@@ -1,0 +1,10 @@
+-- Not-Alone SQLite schema (stub only)
+-- TODO: Define tables once Phase 6 begins.
+--
+-- Planned tables:
+--   1. scrape_runs     (id, started_at, finished_at, target_country, status, notes)
+--   2. products        (id, source_url, title, category, availability, created_at)
+--   3. price_snapshots (id, product_id, run_id, country, price, currency, rating, captured_at)
+--   4. reviews         (id, product_id, reviewer, rating, text, reviewed_at, sentiment_label, sentiment_score)
+--
+-- TODO: Add appropriate PRIMARY KEY, FOREIGN KEY, UNIQUE, and INDEX constraints.

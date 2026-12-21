@@ -1,0 +1,23 @@
+# Virtual environment
+.venv/
+
+# Environment variables and secrets (never commit real secrets)
+.env
+
+# Local database and logs
+data/*.db
+logs/*.log
+
+# Keep placeholder files tracked
+!data/.gitkeep
+!logs/.gitkeep
+
+# Python cache and test artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
