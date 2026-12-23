@@ -1088,21 +1088,31 @@ class TestPipelineCLI:
         assert "No proxy available for country JP" in log_text
 
 
-def test_import_has_no_side_effects() -> None:
+def test_import_has_no_side_effects(tmp_path: Path) -> None:
     repo_root = str(config.REPO_ROOT)
+    temp_db = tmp_path / "should_not_exist.db"
+    temp_log = tmp_path / "should_not_exist.log"
+    default_db = config.REPO_ROOT / "data" / "not_alone.db"
+    default_log = config.REPO_ROOT / "logs" / "pipeline.log"
+
+    def _sig(path: Path) -> tuple[bool, int, int]:
+        if not path.exists():
+            return (False, 0, 0)
+        st = path.stat()
+        return (True, int(st.st_mtime_ns), int(st.st_size))
+
+    before_db = _sig(default_db)
+    before_log = _sig(default_log)
     script = (
-        "import logging, pathlib, sys; "
+        "import logging, os, sys; "
+        f"os.environ['DB_PATH'] = {str(temp_db)!r}; "
+        f"os.environ['LOG_PATH'] = {str(temp_log)!r}; "
         f"sys.path.insert(0, {repo_root!r}); "
         "import config, pipeline; "
         "from fetcher import fetcher; "
-        "root_handlers = len(logging.getLogger().handlers); "
-        "fetcher_handlers = len(fetcher.logger.handlers); "
-        "db_exists = (config.REPO_ROOT / 'data' / 'not_alone.db').exists(); "
-        "log_exists = (config.REPO_ROOT / 'logs' / 'pipeline.log').exists(); "
-        "assert root_handlers == 0, root_handlers; "
-        "assert fetcher_handlers == 0, fetcher_handlers; "
-        "assert not db_exists; "
-        "assert not log_exists"
+        "assert len(logging.getLogger().handlers) == 0; "
+        "assert len(fetcher.logger.handlers) == 0; "
+        "assert len(logging.getLogger('pipeline').handlers) == 0"
     )
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -1111,3 +1121,7 @@ def test_import_has_no_side_effects() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    assert not temp_db.exists()
+    assert not temp_log.exists()
+    assert _sig(default_db) == before_db
+    assert _sig(default_log) == before_log
