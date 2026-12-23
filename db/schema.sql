@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     target_country TEXT,
-    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'partial', 'failed')),
     notes TEXT
 );
 

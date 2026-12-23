@@ -293,7 +293,7 @@ class TestRunPipelineOffline:
         conn = db.get_connection(db_partial)
         try:
             row = conn.execute("SELECT status FROM scrape_runs WHERE id = ?", (summary["run_id"],)).fetchone()
-            assert row["status"] == "completed"
+            assert row["status"] == "partial"
             assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 2
         finally:
             conn.close()

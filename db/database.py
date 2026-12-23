@@ -16,6 +16,7 @@ from typing import Any
 
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "not_alone.db"
+SCHEMA_VERSION = 2
 
 
 def _utc_now_iso() -> str:
@@ -153,28 +154,140 @@ def get_connection(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _rebuild_scrape_runs_for_partial(conn: sqlite3.Connection) -> None:
+    """Rebuild ``scrape_runs`` so its CHECK constraint allows ``'partial'``.
+
+    SQLite cannot alter a CHECK constraint in place, and ``DROP TABLE`` with
+    ``foreign_keys = ON`` would trigger ``ON DELETE SET NULL`` on
+    ``price_snapshots.run_id``. Disable foreign keys outside the transaction,
+    rebuild inside an explicit transaction, re-enable foreign keys, and verify
+    integrity with ``PRAGMA foreign_key_check``.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'scrape_runs'"
+    ).fetchone()
+    if row is None or row["sql"] is None:
+        return
+    if "'partial'" in str(row["sql"]).lower():
+        return
+
+    if conn.in_transaction:
+        conn.commit()
+
+    old_seq: int | None = None
+    seq_table = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+    ).fetchone()
+    if seq_table is not None:
+        seq_row = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'scrape_runs'"
+        ).fetchone()
+        if seq_row is not None and seq_row["seq"] is not None:
+            old_seq = int(seq_row["seq"])
+
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE scrape_runs_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    target_country TEXT,
+                    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'partial', 'failed')),
+                    notes TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO scrape_runs_new (
+                    id, started_at, finished_at, target_country, status, notes
+                )
+                SELECT id, started_at, finished_at, target_country, status, notes
+                FROM scrape_runs
+                """
+            )
+            conn.execute("DROP TABLE scrape_runs;")
+            conn.execute("ALTER TABLE scrape_runs_new RENAME TO scrape_runs;")
+            if old_seq is not None:
+                cur_seq_row = conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'scrape_runs'"
+                ).fetchone()
+                cur_seq = (
+                    int(cur_seq_row["seq"])
+                    if cur_seq_row is not None and cur_seq_row["seq"] is not None
+                    else 0
+                )
+                if old_seq > cur_seq:
+                    if cur_seq_row is not None:
+                        conn.execute(
+                            "UPDATE sqlite_sequence SET seq = ? WHERE name = 'scrape_runs'",
+                            (old_seq,),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO sqlite_sequence (name, seq) VALUES ('scrape_runs', ?)",
+                            (old_seq,),
+                        )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
+
+    fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+    if fk_violations:
+        raise sqlite3.IntegrityError(
+            f"Foreign key check failed after migrating scrape_runs: {fk_violations!r}"
+        )
+
+
+def migrate_db(conn: sqlite3.Connection) -> int:
+    """Apply pending schema migrations tracked via ``PRAGMA user_version``."""
+    current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+
+    if current_version < 1:
+        snapshot_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(price_snapshots)").fetchall()
+        }
+        if snapshot_cols and "route" not in snapshot_cols:
+            conn.execute(
+                "ALTER TABLE price_snapshots "
+                "ADD COLUMN route TEXT CHECK (route IS NULL OR route IN ('direct', 'proxy'))"
+            )
+        conn.execute("PRAGMA user_version = 1;")
+        conn.commit()
+        current_version = 1
+
+    if current_version < 2:
+        _rebuild_scrape_runs_for_partial(conn)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.commit()
+        current_version = SCHEMA_VERSION
+
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return current_version
+
+
 def init_db(
     conn: sqlite3.Connection,
     schema_path: str | Path = DEFAULT_SCHEMA_PATH,
 ) -> None:
-    """Initialize database tables and indexes idempotently from ``schema_path``.
+    """Initialize database tables, indexes, and versioned migrations idempotently.
 
     Note: ``sqlite3.Connection.executescript()`` commits any open transaction
     before executing the SQL script. ``PRAGMA foreign_keys = ON`` is ensured
-    after the script finishes.
+    after the script and migrations finish.
     """
     sql = Path(schema_path).read_text(encoding="utf-8")
     conn.executescript(sql)
-    snapshot_cols = {
-        str(row["name"])
-        for row in conn.execute("PRAGMA table_info(price_snapshots)").fetchall()
-    }
-    if snapshot_cols and "route" not in snapshot_cols:
-        conn.execute(
-            "ALTER TABLE price_snapshots "
-            "ADD COLUMN route TEXT CHECK (route IS NULL OR route IN ('direct', 'proxy'))"
-        )
-        conn.commit()
+    migrate_db(conn)
     conn.execute("PRAGMA foreign_keys = ON;")
 
 

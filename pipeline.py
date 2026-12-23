@@ -543,7 +543,7 @@ def run_pipeline(
             run_status = "completed"
         elif succeeded_jobs > 0:
             summary_status = "partial"
-            run_status = "completed"
+            run_status = "partial"
         else:
             summary_status = "failed"
             run_status = "failed"

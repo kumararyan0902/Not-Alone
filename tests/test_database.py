@@ -96,6 +96,99 @@ def test_get_connection_memory_creates_no_files(
         connection.close()
 
 
+def test_migrate_v0_rebuilds_scrape_runs_preserving_run_ids_and_fk_integrity(
+    tmp_path: Path,
+) -> None:
+    legacy_db = tmp_path / "legacy_v0.db"
+    conn = get_connection(legacy_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE scrape_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                target_country TEXT,
+                status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+                notes TEXT
+            );
+            CREATE TABLE products (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_url TEXT NOT NULL UNIQUE,
+                title TEXT,
+                category TEXT,
+                availability TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE price_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                run_id INTEGER,
+                country TEXT,
+                price REAL CHECK (price IS NULL OR price >= 0),
+                currency TEXT,
+                rating INTEGER CHECK (rating IS NULL OR rating BETWEEN 1 AND 5),
+                captured_at TEXT NOT NULL,
+                FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+                FOREIGN KEY (run_id) REFERENCES scrape_runs(id) ON DELETE SET NULL
+            );
+            INSERT INTO scrape_runs (started_at, finished_at, target_country, status)
+                VALUES ('2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 'GB', 'completed');
+            INSERT INTO scrape_runs (started_at, finished_at, target_country, status)
+                VALUES ('2026-01-02T00:00:00Z', '2026-01-02T00:01:00Z', 'GB', 'failed');
+            INSERT INTO scrape_runs (started_at, finished_at, target_country, status)
+                VALUES ('2026-01-03T00:00:00Z', '2026-01-03T00:01:00Z', 'GB', 'completed');
+            DELETE FROM scrape_runs WHERE id = 3;
+            INSERT INTO products (source_url, title, created_at)
+                VALUES ('https://books.toscrape.com/catalogue/a/index.html', 'Book A', '2026-01-01T00:00:00Z');
+            INSERT INTO price_snapshots (product_id, run_id, country, price, currency, captured_at)
+                VALUES (1, 1, 'GB', 10.0, 'GBP', '2026-01-01T00:00:00Z');
+            INSERT INTO price_snapshots (product_id, run_id, country, price, currency, captured_at)
+                VALUES (1, 2, 'GB', 12.0, 'GBP', '2026-01-02T00:00:00Z');
+            """
+        )
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 0
+
+        init_db(conn)
+        # Re-running init_db must remain idempotent.
+        init_db(conn)
+
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 2
+        assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
+
+        snaps = conn.execute(
+            "SELECT id, run_id, route FROM price_snapshots ORDER BY id ASC"
+        ).fetchall()
+        assert [(r["id"], r["run_id"], r["route"]) for r in snaps] == [
+            (1, 1, None),
+            (2, 2, None),
+        ]
+
+        # Sequence preserved (deleted run 3 means next ID is 4) and 'partial' is accepted.
+        partial_id = start_scrape_run(
+            conn,
+            target_country="GB",
+            status="partial",
+            started_at="2026-01-04T00:00:00Z",
+        )
+        assert partial_id == 4
+        finish_scrape_run(conn, partial_id, status="partial")
+
+        with pytest.raises(sqlite3.IntegrityError):
+            start_scrape_run(conn, target_country="GB", status="bogus")
+
+        # ON DELETE SET NULL foreign key action still works after table rebuild.
+        conn.execute("DELETE FROM scrape_runs WHERE id = 1")
+        conn.commit()
+        assert (
+            conn.execute("SELECT run_id FROM price_snapshots WHERE id = 1").fetchone()["run_id"]
+            is None
+        )
+    finally:
+        conn.close()
+
+
 def test_init_db_is_idempotent_and_ignores_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
