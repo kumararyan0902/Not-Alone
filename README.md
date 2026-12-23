@@ -44,6 +44,7 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   ├── test_cleaner.py
 │   ├── test_database.py
 │   ├── test_fetch_page.py
+│   ├── test_fetcher.py
 │   └── test_parser.py
 ├── .env.example
 ├── .gitignore
@@ -104,8 +105,8 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 The flat top-level package layout intentionally keeps active vertical-slice modules alongside planned stubs until later phases replace or integrate them:
 
-- Active slices: `fetcher/fetch_page.py`, `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
-- Planned stubs: `fetcher/fetcher.py`, `fetcher/proxy_manager.py`, and `parser/parser.py` (specifies `"lxml"` for future full-site parsing).
+- Active slices: `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
+- Planned stubs: `fetcher/proxy_manager.py` and `parser/parser.py` (specifies `"lxml"` for future full-site parsing).
 
 ## Roadmap
 
@@ -114,7 +115,7 @@ The flat top-level package layout intentionally keeps active vertical-slice modu
 - [x] **Phase 2:** Category listing parser (`parser/books.py`, `75893bc`)
 - [x] **Phase 3:** Cleaning, normalization & deduplication (`cleaner/cleaner.py`)
 - [x] **Phase 4:** SQLite history storage (`db/schema.sql`, `db/database.py`)
-- [ ] **Phase 5:** Robust/polite fetching (`fetcher/fetcher.py`)
+- [x] **Phase 5:** Robust/polite fetching (`fetcher/fetcher.py`)
 - [ ] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
 - [ ] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
 - [ ] **Phase 8:** Streamlit dashboard (`app/dashboard.py`)
@@ -302,6 +303,85 @@ Remove-Item raw_books.json, cleaned_books.json
 | --- | --- |
 | `0` | Subcommand (`init`, `ingest`, `changes`, `history`) succeeded (JSON printed to stdout; concise summary to stderr). |
 | `1` | Input/JSON/validation error, SQLite error, or missing database file on `changes`/`history` (error printed to stderr, nothing to stdout). |
+
+## Phase 5
+
+Fetch pages politely with `robots.txt` checking and caching, per-host rate limiting with random jitter, exponential backoff retries (`Retry-After` aware), secret-safe logging, and a CLI using `fetcher/fetcher.py`.
+
+### Error & Retry Policy (`429` vs `403`)
+
+| Status / Error | Meaning | Policy |
+| --- | --- | --- |
+| `2xx` | Request succeeded. | Honors HTTP `Content-Type` charset, falls back to HTML `<meta charset>`, otherwise UTF-8. |
+| `429 Too Many Requests` | Rate limit reached (temporary throttling). | **Retry** with exponential backoff + jitter, honoring numeric or HTTP-date `Retry-After` (clamped to `max_backoff_seconds`). |
+| `500`, `502`, `503`, `504` | Transient server error. | **Retry** with exponential backoff + jitter (and `Retry-After` if provided). |
+| `Timeout`, `ConnectionError` | Transient network or disconnect failure (`Timeout` checked before `ConnectionError`). | **Retry** with exponential backoff + jitter until `max_retries` is exhausted. |
+| `403 Forbidden` | Server explicitly refused access (policy/permission denial, not rate limiting). | **Fail fast** on attempt 1 (zero retries) and raise `FetchHTTPError`. |
+| `401`, `404`, other non-retryable `4xx` | Auth required, missing resource, or client error. | **Fail fast** on attempt 1 (zero retries). |
+| `MissingSchema`, `InvalidURL`, `InvalidSchema`, `InvalidHeader` | Malformed request before reaching the server. | **Fail fast** on attempt 1 with `FetchNetworkError`. |
+
+### `robots.txt` Check & Caching
+
+- Cached per `(origin, sha256(proxy))` under a thread lock with a 1-hour TTL (`cache_ttl_seconds=3600.0`). Plaintext proxy credentials are never stored as cache keys.
+- `200 OK`: parsed with `urllib.robotparser.RobotFileParser` using the exact same `User-Agent` sent on the page request; cached.
+- `404` / `410`: no `robots.txt` published → allowed and cached.
+- `401` / `403`: access denied → deny-all rule cached.
+- `429` / `5xx` / timeout / connection error: **fail closed** (`False`) **without caching**, so the next call recovers automatically once connectivity or server health returns.
+
+### Rate Limiting, Backoff & Jitter
+
+- **Per-host rate limit:** tracks the last request timestamp per origin and waits outside the lock for:
+  `max(0, rate_limit_seconds + random(0, jitter_seconds) - elapsed)`
+- **Retry backoff:** when `Retry-After` is present and valid (non-negative seconds or HTTP-date), sleeps `min(max_backoff_seconds, retry_after + jitter)`; otherwise sleeps `min(max_backoff_seconds, backoff_factor * (2 ** attempt_index) + jitter)`.
+
+### Secret-Safe Logging
+
+- Default log file is `logs/fetcher.log` (gitignored via `logs/*.log`); logs are written to both `stderr` and the optional UTF-8 log file, never `stdout`.
+- Importing `fetcher.fetcher` has no import-time side effects; handlers are attached only via `configure_logging()` (called by `main()`).
+- Proxy URLs strip embedded credentials (`http://***@host:port`), URL userinfo inside exception messages is scrubbed, and sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`) are masked to `[REDACTED]`.
+
+### Run (PowerShell)
+
+```powershell
+# Check robots.txt only (JSON on stdout; exit 0 if allowed, 3 if disallowed)
+.\.venv\Scripts\python.exe -m fetcher.fetcher --check-robots-only
+
+# Fetch default page politely to a UTF-8 file (JSON summary on stdout, logs on stderr + logs/fetcher.log)
+.\.venv\Scripts\python.exe -m fetcher.fetcher --output "$env:TEMP\page.html"
+
+# Disable file logging while keeping stderr logs
+.\.venv\Scripts\python.exe -m fetcher.fetcher --log-file none --output "$env:TEMP\page.html"
+
+# Manual disconnect checkpoint: disconnect Wi-Fi right after starting, then reconnect within ~5-10s
+.\.venv\Scripts\python.exe -m fetcher.fetcher --max-retries 4 --backoff-factor 1.5 --log-level DEBUG --output "$env:TEMP\reconnect_test.html"
+```
+
+### CLI Options
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `url` | `https://books.toscrape.com/` | Target HTTP(S) URL. |
+| `--timeout` | `10` | Per-request timeout in seconds (`> 0`). |
+| `--rate-limit` | `1.0` | Minimum per-origin spacing in seconds (`>= 0`). |
+| `--max-retries` | `3` | Retry attempts after attempt 1 (`>= 0`). |
+| `--backoff-factor` | `1.0` | Base exponential backoff delay in seconds (`>= 0`). |
+| `--max-backoff` | `60.0` | Upper clamp for backoff and `Retry-After` delays (`>= 0`). |
+| `--jitter` | `0.5` | Upper bound for random additive jitter in seconds (`>= 0`). |
+| `--ignore-robots` | off | Skip `robots.txt` check before fetching. |
+| `--check-robots-only` | off | Check `robots.txt` only and print JSON `{"url", "allowed"}`. |
+| `--output`, `-o` | none | Write UTF-8 HTML to a file and print a JSON summary to `stdout`. |
+| `--log-file` | `logs/fetcher.log` | Log file path; pass `""` or `none` to disable file logging. |
+| `--log-level` | `INFO` | One of `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Page fetched cleanly, or `--check-robots-only` reported `allowed: true`. |
+| `1` | Non-2xx HTTP error (`FetchHTTPError`, including fast-fail `403` and exhausted `429`/`5xx`). |
+| `2` | Invalid URL or exhausted network/timeout error (`FetchNetworkError`). |
+| `3` | Blocked or unreachable `robots.txt` (`RobotsDisallowedError`), or `--check-robots-only` reported `allowed: false`. |
+| `4` | Invalid CLI parameter (`ValueError`) or file/log I/O error (`OSError`). |
 
 ## Ethics
 
