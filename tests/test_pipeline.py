@@ -389,6 +389,73 @@ class TestRunPipelineOffline:
         assert res_url["status"] == "failed"
         assert "Proxy URL is configured" in res_url["jobs"][0]["error"]
 
+    def test_interrupted_run_marks_scrape_run_failed(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "interrupted.db"
+        cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+        url_ok = "https://books.toscrape.com/catalogue/category/books/ok_1/index.html"
+        url_boom = "https://books.toscrape.com/catalogue/category/books/boom_2/index.html"
+
+        def interrupt_on_second(url: str, **kw: Any) -> str:
+            if url == url_boom:
+                raise KeyboardInterrupt("ctrl-c via http://alice:secret@proxy:8080")
+            return _make_books_html("£14.00", "£16.00")
+
+        with pytest.raises(KeyboardInterrupt):
+            pipeline.run_pipeline(
+                [url_ok, url_boom],
+                settings=cfg,
+                notes="batch-1",
+                fetch_fn=interrupt_on_second,
+            )
+
+        conn = db.get_connection(db_file)
+        try:
+            run = conn.execute("SELECT * FROM scrape_runs").fetchone()
+            assert run["status"] == "failed"
+            assert run["finished_at"] is not None
+            assert "KeyboardInterrupt" in run["notes"]
+            assert "alice" not in run["notes"]
+            assert "secret" not in run["notes"]
+            assert "http://***@proxy:8080" in run["notes"]
+            assert "succeeded=1" in run["notes"]
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 2
+        finally:
+            conn.close()
+
+    def test_interrupted_mid_save_rolls_back_active_savepoint(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "interrupted_save.db"
+        cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+
+        def interrupt_during_save(
+            conn: Any,
+            record: Any,
+            **kw: Any,
+        ) -> int:
+            if "full-moon" in str(record.get("url", "")):
+                raise KeyboardInterrupt("stopped mid-write")
+            return db.save_product_snapshot(conn, record, **kw)
+
+        original_save = pipeline.save_product_snapshot
+        try:
+            pipeline.save_product_snapshot = interrupt_during_save  # type: ignore[assignment]
+            with pytest.raises(KeyboardInterrupt):
+                pipeline.run_pipeline(
+                    [BASE_CAT_URL],
+                    settings=cfg,
+                    fetch_fn=lambda url, **kw: _make_books_html("£14.00", "£16.00"),
+                )
+        finally:
+            pipeline.save_product_snapshot = original_save
+
+        conn = db.get_connection(db_file)
+        try:
+            run = conn.execute("SELECT * FROM scrape_runs").fetchone()
+            assert run["status"] == "failed"
+            assert run["finished_at"] is not None
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 0
+        finally:
+            conn.close()
+
     def test_records_route_direct_and_proxy_on_snapshots(self, tmp_path: Path) -> None:
         db_file = tmp_path / "route.db"
         cfg_direct = config.Settings(db_path=str(db_file), target_country="GB", log_path="")

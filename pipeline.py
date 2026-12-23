@@ -358,6 +358,8 @@ def run_pipeline(
     saved_total = 0
 
     conn = get_connection(resolved_db_path)
+    run_id: int | None = None
+    run_finished = False
     try:
         init_db(conn)
         run_id = start_scrape_run(
@@ -532,6 +534,14 @@ def run_pipeline(
                         job["country"],
                         safe_msg,
                     )
+                except BaseException:
+                    if savepoint_active:
+                        try:
+                            conn.execute("ROLLBACK TO SAVEPOINT pipeline_job")
+                            conn.execute("RELEASE SAVEPOINT pipeline_job")
+                        except sqlite3.Error:
+                            conn.rollback()
+                    raise
 
                 job_results.append(job_result)
         finally:
@@ -557,6 +567,38 @@ def run_pipeline(
             else stats_note
         )
         finish_scrape_run(conn, run_id, status=run_status, notes=final_notes, commit=True)
+        run_finished = True
+    except BaseException as exc:
+        if run_id is not None and not run_finished:
+            safe_exc = _redact_text(str(exc))
+            reason = (
+                f"{exc.__class__.__name__}: {safe_exc}"
+                if safe_exc
+                else exc.__class__.__name__
+            )
+            interrupted_note = (
+                f"interrupted ({reason}) | "
+                f"succeeded={succeeded_jobs}, failed={failed_jobs}, saved={saved_total}"
+            )
+            final_notes = (
+                f"{notes.strip()} | {interrupted_note}"
+                if isinstance(notes, str) and notes.strip()
+                else interrupted_note
+            )
+            logger.error("Run %s interrupted: %s", run_id, reason)
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+                finish_scrape_run(
+                    conn,
+                    run_id,
+                    status="failed",
+                    notes=final_notes,
+                    commit=True,
+                )
+            except sqlite3.Error:
+                logger.exception("Failed to mark interrupted run %s as failed", run_id)
+        raise
     finally:
         conn.close()
 
@@ -756,6 +798,9 @@ def main(argv: list[str] | None = None) -> int:
             notes=args.notes,
             dry_run=args.dry_run,
         )
+    except KeyboardInterrupt:
+        sys.stderr.write("Error: Pipeline interrupted\n")
+        return 130
     except ValueError as exc:
         sys.stderr.write(f"Error: {_redact_text(str(exc))}\n")
         return 2
