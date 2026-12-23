@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -73,6 +74,50 @@ def parse_books(html: str, base_url: str) -> list[dict[str, str | None]]:
         )
 
     return books
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    """Return normalized ``(scheme, hostname, effective_port)`` for an HTTP(S) URL."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parts.hostname.lower(), effective_port)
+
+
+def extract_next_page_url(html: str, base_url: str) -> str | None:
+    """Return the normalized same-origin ``next`` pagination URL, or ``None``.
+
+    Looks for ``li.next a`` (used by books.toscrape.com) and falls back to
+    ``a[rel~="next"]``. Cross-origin, non-HTTP(S), malformed, or whitespace-containing
+    links are rejected by returning ``None``. Fragments are stripped.
+    """
+    base_origin = _origin_key(base_url)
+    if base_origin is None:
+        return None
+
+    soup = BeautifulSoup(html, "html.parser")
+    next_link = soup.select_one("li.next a") or soup.select_one('a[rel~="next"]')
+    if next_link is None:
+        return None
+    href = next_link.get("href")
+    if not isinstance(href, str) or not href.strip():
+        return None
+
+    resolved = urljoin(base_url, href.strip())
+    if re.search(r"\s", resolved):
+        return None
+    candidate_origin = _origin_key(resolved)
+    if candidate_origin is None or candidate_origin != base_origin:
+        return None
+
+    parts = urlsplit(resolved)
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, ""))
 
 
 def main(argv: list[str] | None = None) -> int:

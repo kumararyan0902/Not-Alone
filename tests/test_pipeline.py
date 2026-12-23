@@ -389,6 +389,110 @@ class TestRunPipelineOffline:
         assert res_url["status"] == "failed"
         assert "Proxy URL is configured" in res_url["jobs"][0]["error"]
 
+    def test_pagination_same_origin_max_pages_cycle_and_atomic_save(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        p1 = "https://books.toscrape.com/catalogue/category/books/fiction_10/index.html"
+        p2 = "https://books.toscrape.com/catalogue/category/books/fiction_10/page-2.html"
+        p3 = "https://books.toscrape.com/catalogue/category/books/fiction_10/page-3.html"
+
+        def page_html(title: str, slug: str, price: str, next_href: str | None) -> str:
+            pager = (
+                f'<ul class="pager"><li class="next"><a href="{next_href}">next</a></li></ul>'
+                if next_href
+                else ""
+            )
+            return f"""
+            <html><body>
+              <article class="product_pod">
+                <p class="star-rating Four"></p>
+                <h3><a href="../../../{slug}/index.html" title="{title}">{title}</a></h3>
+                <p class="price_color">{price}</p>
+              </article>
+              {pager}
+            </body></html>
+            """
+
+        pages = {
+            p1: page_html("Book One", "book-1", "£10.00", "page-2.html"),
+            p2: page_html("Book Two", "book-2", "£11.00", "page-3.html"),
+            p3: page_html("Book Three", "book-3", "£12.00", None),
+        }
+
+        # Follows all 3 pages and saves them together.
+        db_all = tmp_path / "pages_all.db"
+        cfg_all = config.Settings(db_path=str(db_all), target_country="GB", log_path="")
+        summary_all = pipeline.run_pipeline(
+            [{"url": p1, "category": "Fiction"}],
+            settings=cfg_all,
+            fetch_fn=lambda url, **kw: pages[url],
+        )
+        assert summary_all["status"] == "completed"
+        assert summary_all["jobs"][0]["pages_fetched"] == 3
+        assert summary_all["saved_snapshots"] == 3
+
+        # Respects max_pages=2.
+        db_cap = tmp_path / "pages_cap.db"
+        cfg_cap = config.Settings(db_path=str(db_cap), target_country="GB", log_path="")
+        summary_cap = pipeline.run_pipeline(
+            [{"url": p1, "category": "Fiction"}],
+            settings=cfg_cap,
+            max_pages=2,
+            fetch_fn=lambda url, **kw: pages[url],
+        )
+        assert summary_cap["status"] == "completed"
+        assert summary_cap["jobs"][0]["pages_fetched"] == 2
+        assert summary_cap["saved_snapshots"] == 2
+
+        # Cross-origin next link is ignored.
+        db_xo = tmp_path / "pages_xo.db"
+        cfg_xo = config.Settings(db_path=str(db_xo), target_country="GB", log_path="")
+        seen_xo: list[str] = []
+
+        def fetch_xo(url: str, **kw: Any) -> str:
+            seen_xo.append(url)
+            return page_html("Book One", "book-1", "£10.00", "https://evil.example/page-2.html")
+
+        summary_xo = pipeline.run_pipeline([p1], settings=cfg_xo, fetch_fn=fetch_xo)
+        assert seen_xo == [p1]
+        assert summary_xo["jobs"][0]["pages_fetched"] == 1
+        assert summary_xo["saved_snapshots"] == 1
+
+        # Cycle (page-2 -> index.html) stops cleanly without looping.
+        db_cyc = tmp_path / "pages_cycle.db"
+        cfg_cyc = config.Settings(db_path=str(db_cyc), target_country="GB", log_path="")
+        cycle_pages = {
+            p1: page_html("Book One", "book-1", "£10.00", "page-2.html"),
+            p2: page_html("Book Two", "book-2", "£11.00", "index.html"),
+        }
+        summary_cyc = pipeline.run_pipeline(
+            [p1],
+            settings=cfg_cyc,
+            max_pages=5,
+            fetch_fn=lambda url, **kw: cycle_pages[url],
+        )
+        assert summary_cyc["jobs"][0]["pages_fetched"] == 2
+        assert summary_cyc["saved_snapshots"] == 2
+
+        # Failure on page 2 fails the entire job and saves 0 snapshots from page 1.
+        db_fail = tmp_path / "pages_fail.db"
+        cfg_fail = config.Settings(db_path=str(db_fail), target_country="GB", log_path="")
+
+        def fetch_fail_p2(url: str, **kw: Any) -> str:
+            if url == p2:
+                raise polite_fetcher.FetchNetworkError("connection lost", url=url, attempts=1)
+            return pages[url]
+
+        summary_fail = pipeline.run_pipeline([p1], settings=cfg_fail, fetch_fn=fetch_fail_p2)
+        assert summary_fail["status"] == "failed"
+        assert summary_fail["saved_snapshots"] == 0
+        conn = db.get_connection(db_fail)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 0
+        finally:
+            conn.close()
+
     def test_interrupted_run_marks_scrape_run_failed(self, tmp_path: Path) -> None:
         db_file = tmp_path / "interrupted.db"
         cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
@@ -737,6 +841,14 @@ class TestPipelineCLI:
         assert code3 == 2
         assert out3.out == ""
         assert "Traceback" not in out3.err
+
+        code4 = pipeline.main(
+            ["--dry-run", "--max-pages", "0", "--env-file", env_file, "--log-file", "none"]
+        )
+        out4 = capsys.readouterr()
+        assert code4 == 2
+        assert out4.out == ""
+        assert "Traceback" not in out4.err
 
 
     def test_module_cli_logs_pipeline_error_to_file(self, tmp_path: Path) -> None:

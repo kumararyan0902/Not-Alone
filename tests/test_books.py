@@ -9,7 +9,7 @@ import pytest
 import requests
 
 from fetcher.fetch_page import fetch
-from parser.books import DEFAULT_URL, main, parse_books
+from parser.books import DEFAULT_URL, extract_next_page_url, main, parse_books
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -28,6 +28,31 @@ def make_response(url: str, status_code: int, html: str) -> requests.Response:
     response._content = html.encode("utf-8")
     response.encoding = "utf-8"
     return response
+
+
+def test_extract_next_page_url_same_origin_rules() -> None:
+    base = "https://books.toscrape.com/catalogue/category/books/fiction_10/index.html"
+    assert (
+        extract_next_page_url(
+            '<ul class="pager"><li class="next"><a href="page-2.html#top">next</a></li></ul>',
+            base,
+        )
+        == "https://books.toscrape.com/catalogue/category/books/fiction_10/page-2.html"
+    )
+    assert (
+        extract_next_page_url(
+            '<a rel="next" href="https://BOOKS.TOSCRAPE.COM:443/catalogue/page-2.html">Next</a>',
+            base,
+        )
+        == "https://books.toscrape.com:443/catalogue/page-2.html"
+    )
+    assert extract_next_page_url("<p>No pagination</p>", base) is None
+    assert extract_next_page_url('<li class="next"><a href="   ">next</a></li>', base) is None
+    # Reject cross-origin host, protocol-relative cross-origin, scheme downgrade, and JS URL.
+    assert extract_next_page_url('<li class="next"><a href="https://evil.example/page-2.html">next</a></li>', base) is None
+    assert extract_next_page_url('<li class="next"><a href="//evil.example/page-2.html">next</a></li>', base) is None
+    assert extract_next_page_url('<li class="next"><a href="http://books.toscrape.com/page-2.html">next</a></li>', base) is None
+    assert extract_next_page_url('<li class="next"><a href="javascript:void(0)">next</a></li>', base) is None
 
 
 def test_parse_books_two_complete_books_in_order() -> None:

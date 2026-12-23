@@ -35,7 +35,11 @@ from fetcher.proxy_manager import (
     load_proxy_pool,
     redact_proxy_dict,
 )
-from parser.books import DEFAULT_URL as DEFAULT_BOOK_URL, parse_books
+from parser.books import (
+    DEFAULT_URL as DEFAULT_BOOK_URL,
+    extract_next_page_url,
+    parse_books,
+)
 
 DEFAULT_TARGETS: tuple[str, ...] = (DEFAULT_BOOK_URL,)
 
@@ -109,6 +113,27 @@ def _validate_non_negative_int(value: object, *, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
     return value
+
+
+def _validate_positive_int(value: object, *, name: str) -> int:
+    """Validate that ``value`` is a non-boolean integer ``>= 1``."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    """Return normalized ``(scheme, hostname, effective_port)`` for an HTTP(S) URL."""
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parsed.hostname.lower(), effective_port)
 
 
 def _validate_iso_timestamp(value: str | None) -> str:
@@ -220,6 +245,7 @@ def run_pipeline(
     max_retries: int = 3,
     backoff_factor: float = 1.0,
     jitter_seconds: float = 0.5,
+    max_pages: int = 5,
     captured_at: str | None = None,
     notes: str | None = None,
     dry_run: bool = False,
@@ -254,6 +280,7 @@ def run_pipeline(
     valid_max_retries = _validate_non_negative_int(max_retries, name="max_retries")
     valid_backoff = _validate_non_negative_float(backoff_factor, name="backoff_factor")
     valid_jitter = _validate_non_negative_float(jitter_seconds, name="jitter_seconds")
+    valid_max_pages = _validate_positive_int(max_pages, name="max_pages")
 
     raw_pool = cfg.proxy_pool if proxy_pool is None else proxy_pool
     if raw_pool.strip():
@@ -323,6 +350,7 @@ def run_pipeline(
                         else ("proxy" if safe_proxy is not None else "direct")
                     ),
                     "proxy": safe_proxy,
+                    "pages_fetched": 0,
                     "raw_records": 0,
                     "cleaned_records": 0,
                     "dropped_records": 0,
@@ -382,6 +410,7 @@ def run_pipeline(
                     "status": "pending",
                     "route": None,
                     "proxy": None,
+                    "pages_fetched": 0,
                     "raw_records": 0,
                     "cleaned_records": 0,
                     "dropped_records": 0,
@@ -395,35 +424,63 @@ def run_pipeline(
                     job_result["route"] = route
                     job_result["proxy"] = redact_proxy_dict(proxy)
 
-                    if fetch_fn is None:
-                        check_socks_dependency(proxy)
-                        html = fetch_page(
-                            job["url"],
-                            proxy=proxy,
-                            timeout=valid_timeout,
-                            rate_limit_seconds=valid_rate_limit,
-                            max_retries=valid_max_retries,
-                            backoff_factor=valid_backoff,
-                            jitter_seconds=valid_jitter,
-                            respect_robots=respect_robots,
-                            session=active_session,
-                        )
-                    else:
-                        html = fetch_fn(
-                            job["url"],
-                            proxy=proxy,
-                            timeout=valid_timeout,
-                            rate_limit_seconds=valid_rate_limit,
-                            max_retries=valid_max_retries,
-                            backoff_factor=valid_backoff,
-                            jitter_seconds=valid_jitter,
-                            respect_robots=respect_robots,
-                            session=active_session,
-                        )
+                    current_url = job["url"]
+                    base_origin = _origin_key(job["url"])
+                    visited_urls: set[str] = set()
+                    raw_records: list[Any] = []
+                    pages_fetched = 0
 
-                    # fetch_page returns decoded HTML str without the post-redirect URL,
-                    # so pass job["url"] as base_url to parse_books.
-                    raw_records = parser_impl(html, job["url"])
+                    while current_url and pages_fetched < valid_max_pages:
+                        if current_url in visited_urls:
+                            break
+                        visited_urls.add(current_url)
+
+                        if fetch_fn is None:
+                            check_socks_dependency(proxy)
+                            html = fetch_page(
+                                current_url,
+                                proxy=proxy,
+                                timeout=valid_timeout,
+                                rate_limit_seconds=valid_rate_limit,
+                                max_retries=valid_max_retries,
+                                backoff_factor=valid_backoff,
+                                jitter_seconds=valid_jitter,
+                                respect_robots=respect_robots,
+                                session=active_session,
+                            )
+                        else:
+                            html = fetch_fn(
+                                current_url,
+                                proxy=proxy,
+                                timeout=valid_timeout,
+                                rate_limit_seconds=valid_rate_limit,
+                                max_retries=valid_max_retries,
+                                backoff_factor=valid_backoff,
+                                jitter_seconds=valid_jitter,
+                                respect_robots=respect_robots,
+                                session=active_session,
+                            )
+
+                        pages_fetched += 1
+                        job_result["pages_fetched"] = pages_fetched
+                        # fetch_page returns decoded HTML str without the post-redirect URL,
+                        # so pass current_url as base_url to parse_books.
+                        raw_records.extend(parser_impl(html, current_url))
+
+                        if pages_fetched >= valid_max_pages:
+                            break
+                        next_url = extract_next_page_url(html, current_url)
+                        if next_url is None or next_url in visited_urls:
+                            break
+                        if _origin_key(next_url) != base_origin:
+                            logger.warning(
+                                "Stopping pagination for %s: cross-origin link ignored (%s)",
+                                _redact_text(job["url"]),
+                                _redact_text(next_url),
+                            )
+                            break
+                        current_url = next_url
+
                     if not raw_records:
                         raise RuntimeError(
                             f"Parsed 0 records from {_redact_text(job['url'])}"
@@ -704,6 +761,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum random additive jitter in seconds (default: 0.5).",
     )
     parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=5,
+        help="Maximum pagination pages to follow per job (default: 5).",
+    )
+    parser.add_argument(
         "--captured-at",
         default=None,
         help="Explicit ISO-8601 capture timestamp (default: current UTC time).",
@@ -794,6 +857,7 @@ def main(argv: list[str] | None = None) -> int:
             max_retries=args.max_retries,
             backoff_factor=args.backoff_factor,
             jitter_seconds=args.jitter,
+            max_pages=args.max_pages,
             captured_at=args.captured_at,
             notes=args.notes,
             dry_run=args.dry_run,
