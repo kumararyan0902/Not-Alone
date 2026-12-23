@@ -42,10 +42,12 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   ├── fixtures/
 │   ├── test_books.py
 │   ├── test_cleaner.py
+│   ├── test_config.py
 │   ├── test_database.py
 │   ├── test_fetch_page.py
 │   ├── test_fetcher.py
 │   ├── test_parser.py
+│   ├── test_pipeline.py
 │   └── test_proxy_manager.py
 ├── .env.example
 ├── .gitignore
@@ -106,8 +108,8 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 The flat top-level package layout intentionally keeps active vertical-slice modules alongside planned stubs until later phases replace or integrate them:
 
-- Active slices: `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
-- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing).
+- Active slices: `config.py` (uses pinned `python-dotenv` via `dotenv_values`), `pipeline.py` (orchestrates Phases 2–6), `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
+- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing). `lxml`, `pandas`, and `streamlit` remain unpinned in `requirements.txt` until Phases 8–9.
 
 ## Roadmap
 
@@ -118,7 +120,7 @@ The flat top-level package layout intentionally keeps active vertical-slice modu
 - [x] **Phase 4:** SQLite history storage (`db/schema.sql`, `db/database.py`)
 - [x] **Phase 5:** Robust/polite fetching (`fetcher/fetcher.py`)
 - [x] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
-- [ ] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
+- [x] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
 - [ ] **Phase 8:** Streamlit dashboard (`app/dashboard.py`)
 - [ ] **Phase 9:** Review sentiment & AI summary (`analysis/sentiment.py`)
 - [ ] **Phase 10:** Resume polish & deployment
@@ -425,6 +427,50 @@ Build credential-safe `requests` proxy mappings, apply provider-neutral geo-targ
 ### Proxy Testing Ethics
 
 Test proxy configurations only against targets that permit automated access, dedicated IP-echo services such as `https://httpbin.org/ip`, or your own local test server.
+
+## Phase 7
+
+Load `.env` settings safely with `config.py` and run the entire scraping, parsing, cleaning, and SQLite ingestion pipeline in one command with `pipeline.py`.
+
+### Configuration & Precedence (`config.py`)
+
+- **Precedence:** CLI flags > process environment variables (`os.environ`) > `.env` file > built-in defaults.
+- **No global mutation:** `load_settings()` reads `.env` via `python-dotenv`'s `dotenv_values(..., encoding="utf-8-sig")` instead of mutating `os.environ`, so an explicit empty env var (e.g., `PROXY_URL=""`) cleanly overrides a non-empty `.env` entry.
+- **Path resolution:** Relative `DB_PATH` and `LOG_PATH` values resolve against the repository root (`REPO_ROOT`), never the caller's current working directory. `:memory:` and `file:` SQLite URIs are preserved verbatim, and `LOG_PATH=none` disables file logging.
+- **Secret safety:** The frozen `Settings` dataclass masks `proxy_url`, `proxy_user`, `proxy_pass`, and `proxy_pool` in `repr()`, and `to_safe_dict()` redacts embedded URL credentials and secrets.
+
+### Orchestration (`pipeline.py`)
+
+- **Stage chain:** `fetcher.proxy_manager -> fetcher.fetcher -> parser.books -> cleaner.cleaner -> db.database`.
+- **Job planning & deduplication:** `plan_jobs()` validates URLs and 2-letter ISO country codes, normalizes URLs (lowercase scheme/host, drop `#fragment`), and deduplicates by `(url, country)` in first-seen order.
+- **Error isolation & savepoints:** Jobs execute sequentially, each wrapping SQLite writes in `SAVEPOINT pipeline_job` so a failing job rolls back cleanly without losing previously committed jobs. Error messages scrub embedded URL credentials.
+- **Redirect / `base_url` note:** `fetcher.fetcher.fetch_page()` returns decoded HTML text (`str`) without the post-redirect final URL, so `pipeline.py` passes `job["url"]` as `base_url` to `parser.books.parse_books()`.
+- **Dashboard & screenshot notes:** Phase 8's Streamlit dashboard (`app/dashboard.py`) can import `load_settings()` and `run_pipeline()` directly. Always redact any real public IP address before pasting `check-ip` outputs into docs or screenshots.
+
+### Run (PowerShell)
+
+```powershell
+# Offline dry-run preview (zero network calls, creates no DB file)
+.\.venv\Scripts\python.exe -m pipeline --dry-run --country GB --db-path "$env:TEMP\p7_dry.db" --log-file none
+
+# Single-command end-to-end live run against books.toscrape.com (Travel category)
+.\.venv\Scripts\python.exe -m pipeline --country GB --category Travel
+
+# Run from a UTF-8 JSON targets file (strings or {"url", "country", "category"} objects)
+.\.venv\Scripts\python.exe -m pipeline --targets-file targets.json --country GB --dry-run
+
+# Inspect accumulated price history after two runs
+.\.venv\Scripts\python.exe -m db.database changes
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Pipeline completed (`"completed"`) or dry-run succeeded (`"dry_run"`); JSON summary written to `stdout`. |
+| `1` | One or more jobs failed (`"partial"` or `"failed"`); JSON summary still written to `stdout` for inspection. |
+| `2` | Invalid CLI flag, config value, or missing/invalid `--targets-file` JSON (`stdout` empty, redacted error on `stderr`). |
+| `3` | Logging/file `OSError` or `sqlite3.Error` outside per-job handling (`stdout` empty, redacted error on `stderr`). |
 
 ## Ethics
 

@@ -3,5 +3,5 @@ beautifulsoup4==4.15.0
 lxml
 pandas
 streamlit
-python-dotenv
+python-dotenv==1.2.4
 pytest==9.2.0

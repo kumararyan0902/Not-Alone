@@ -1,0 +1,553 @@
+"""Offline unit and integration tests for pipeline.py."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+import config
+from db import database as db
+from fetcher import fetcher as polite_fetcher
+from fetcher import proxy_manager as pm
+import pipeline
+
+BASE_CAT_URL = "https://books.toscrape.com/catalogue/category/books/travel_2/index.html"
+
+
+def _make_books_html(price_one: str, price_two: str = "£45.17") -> str:
+    return f"""
+    <html>
+      <body>
+        <article class="product_pod">
+          <p class="star-rating Four"></p>
+          <h3><a href="../../../its-only-the-himalayas_981/index.html"
+                 title="It's Only the Himalayas">It's Only...</a></h3>
+          <p class="price_color">{price_one}</p>
+        </article>
+        <article class="product_pod">
+          <p class="star-rating Two"></p>
+          <h3><a href="../../../full-moon-over-noahs-ark_811/index.html"
+                 title="Full Moon over Noah's Ark">Full Moon...</a></h3>
+          <p class="price_color">{price_two}</p>
+        </article>
+      </body>
+    </html>
+    """
+
+
+@pytest.fixture(autouse=True)
+def _reset_proxy_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    pm.reset_rotation_state()
+    for key in (
+        "PROXY_URL",
+        "PROXY_USER",
+        "PROXY_PASS",
+        "PROXY_POOL",
+        "DB_PATH",
+        "TARGET_COUNTRY",
+        "LOG_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    yield
+    pm.reset_rotation_state()
+    for handler in list(polite_fetcher.logger.handlers):
+        if getattr(handler, "_not_alone_handler", False):
+            polite_fetcher.logger.removeHandler(handler)
+            handler.close()
+
+
+class TestPlanJobs:
+    def test_normalizes_and_deduplicates_preserving_order(self) -> None:
+        jobs = pipeline.plan_jobs(
+            [
+                "HTTPS://Books.ToScrape.com/catalogue/Page-1.html#top",
+                {"url": "https://books.toscrape.com/catalogue/Page-1.html#other", "category": " Travel "},
+                {"url": "https://books.toscrape.com/catalogue/Page-1.html", "country": "us"},
+                "https://books.toscrape.com/catalogue/page-2.html",
+            ],
+            country="gb",
+        )
+
+        assert jobs == [
+            {
+                "url": "https://books.toscrape.com/catalogue/Page-1.html",
+                "country": "GB",
+                "category": None,
+            },
+            {
+                "url": "https://books.toscrape.com/catalogue/Page-1.html",
+                "country": "US",
+                "category": None,
+            },
+            {
+                "url": "https://books.toscrape.com/catalogue/page-2.html",
+                "country": "GB",
+                "category": None,
+            },
+        ]
+
+    @pytest.mark.parametrize(
+        "bad_targets,country",
+        [
+            ("https://books.toscrape.com/", "GB"),
+            (b"https://books.toscrape.com/", "GB"),
+            ([], "GB"),
+            (["ftp://books.toscrape.com/file"], "GB"),
+            (["https://books.toscrape.com/"], ""),
+            ([{"url": "https://books.toscrape.com/", "country": "USA"}], "GB"),
+            ([{"url": "https://books.toscrape.com/", "category": 123}], "GB"),
+            ([123], "GB"),
+        ],
+    )
+    def test_rejects_invalid_inputs(self, bad_targets: Any, country: str) -> None:
+        with pytest.raises(ValueError):
+            pipeline.plan_jobs(bad_targets, country=country)
+
+
+class TestRunPipelineOffline:
+    def test_two_run_end_to_end_tracks_price_change(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "two_run.db"
+        cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+        html_by_run = [
+            _make_books_html("£51.77", "£45.17"),
+            _make_books_html("£49.77", "£45.17"),
+        ]
+
+        summary1 = pipeline.run_pipeline(
+            [{"url": BASE_CAT_URL, "category": "Travel"}],
+            settings=cfg,
+            captured_at="2026-01-01T10:00:00Z",
+            fetch_fn=lambda url, **kw: html_by_run[0],
+        )
+        summary2 = pipeline.run_pipeline(
+            [{"url": BASE_CAT_URL, "category": "Travel"}],
+            settings=cfg,
+            captured_at="2026-01-02T10:00:00Z",
+            fetch_fn=lambda url, **kw: html_by_run[1],
+        )
+
+        assert summary1["status"] == "completed"
+        assert summary1["saved_snapshots"] == 2
+        assert summary2["status"] == "completed"
+        assert summary2["saved_snapshots"] == 2
+
+        conn = db.get_connection(db_file)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 2
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 4
+            assert conn.execute("SELECT COUNT(*) FROM scrape_runs").fetchone()[0] == 2
+
+            changes = db.get_price_changes(conn, changed_only=True)
+            assert len(changes) == 1
+            assert changes[0]["delta"] == -2.0
+            assert changes[0]["pct_change"] == -3.86
+        finally:
+            conn.close()
+
+    def test_category_enrichment_and_missing_url_record(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "cat.db"
+        cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+
+        def fake_parse(html: str, base_url: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "title": "Valid Book",
+                    "price": "£10.00",
+                    "rating": "Three",
+                    "url": "https://books.toscrape.com/catalogue/valid_1/index.html",
+                },
+                {
+                    "title": "Already Categorized",
+                    "price": "£12.00",
+                    "rating": "Five",
+                    "url": "https://books.toscrape.com/catalogue/cat_2/index.html",
+                    "category": "Fiction",
+                },
+                {
+                    "title": "No URL Book",
+                    "price": "£8.00",
+                    "rating": "Two",
+                    "url": None,
+                },
+            ]
+
+        summary = pipeline.run_pipeline(
+            [{"url": BASE_CAT_URL, "category": "Travel"}],
+            settings=cfg,
+            fetch_fn=lambda url, **kw: "<html></html>",
+            parse_fn=fake_parse,
+        )
+
+        assert summary["status"] == "completed"
+        assert summary["raw_records"] == 3
+        assert summary["cleaned_records"] == 3
+        assert summary["dropped_records"] == 1
+        assert summary["saved_snapshots"] == 2
+
+        conn = db.get_connection(db_file)
+        try:
+            rows = conn.execute("SELECT title, category FROM products ORDER BY title").fetchall()
+            cats = {row["title"]: row["category"] for row in rows}
+            assert cats == {
+                "Already Categorized": "Fiction",
+                "Valid Book": "Travel",
+            }
+        finally:
+            conn.close()
+
+    def test_proxy_pool_rotation_redaction_and_strict_country(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "pool.db"
+        pool = (
+            "US=http://u1:s1@us1.example:8080,"
+            "US=http://u2:s2@us2.example:8080"
+        )
+        cfg = config.Settings(db_path=str(db_file), proxy_pool=pool, target_country="US", log_path="")
+        seen_proxies: list[dict[str, str] | None] = []
+
+        def fake_fetch(url: str, *, proxy: dict[str, str] | None = None, **kw: Any) -> str:
+            seen_proxies.append(proxy)
+            return _make_books_html("£20.00")
+
+        summary = pipeline.run_pipeline(
+            [
+                "https://books.toscrape.com/catalogue/category/books/travel_2/index.html",
+                "https://books.toscrape.com/catalogue/category/books/mystery_3/index.html",
+                {"url": "https://books.toscrape.com/catalogue/category/books/art_25/index.html", "country": "JP"},
+            ],
+            settings=cfg,
+            strict_country=True,
+            fetch_fn=fake_fetch,
+        )
+
+        assert seen_proxies[0] == {
+            "http": "http://u1:s1@us1.example:8080",
+            "https": "http://u1:s1@us1.example:8080",
+        }
+        assert seen_proxies[1] == {
+            "http": "http://u2:s2@us2.example:8080",
+            "https": "http://u2:s2@us2.example:8080",
+        }
+        assert summary["status"] == "partial"
+        assert summary["succeeded_jobs"] == 2
+        assert summary["failed_jobs"] == 1
+        assert summary["jobs"][0]["proxy"] == {
+            "http": "http://***@us1.example:8080",
+            "https": "http://***@us1.example:8080",
+        }
+        assert summary["jobs"][1]["proxy"] == {
+            "http": "http://***@us2.example:8080",
+            "https": "http://***@us2.example:8080",
+        }
+        serialized = json.dumps(summary)
+        for secret in ("u1:s1", "u2:s2", "s1@", "s2@"):
+            assert secret not in serialized
+        assert "No proxy available for country JP" in summary["jobs"][2]["error"]
+
+    def test_error_message_redacts_embedded_credentials(self, tmp_path: Path) -> None:
+        cfg = config.Settings(db_path=str(tmp_path / "redact.db"), target_country="GB", log_path="")
+
+        def boom(url: str, **kw: Any) -> str:
+            raise RuntimeError("failed via http://alice:secret@proxy:8080")
+
+        summary = pipeline.run_pipeline([BASE_CAT_URL], settings=cfg, fetch_fn=boom)
+
+        assert summary["status"] == "failed"
+        assert "alice" not in summary["jobs"][0]["error"]
+        assert "secret" not in summary["jobs"][0]["error"]
+        assert "http://***@proxy:8080" in summary["jobs"][0]["error"]
+        assert "alice:secret" not in json.dumps(summary["errors"])
+
+    def test_partial_and_all_failed_db_status_and_savepoint_rollback(self, tmp_path: Path) -> None:
+        db_partial = tmp_path / "partial.db"
+        cfg_partial = config.Settings(db_path=str(db_partial), target_country="GB", log_path="")
+        url_bad = "https://books.toscrape.com/catalogue/category/books/bad_1/index.html"
+        url_ok = "https://books.toscrape.com/catalogue/category/books/ok_2/index.html"
+
+        def partial_fetch(url: str, **kw: Any) -> str:
+            if url == url_bad:
+                raise polite_fetcher.FetchHTTPError(
+                    "HTTP 403 Forbidden",
+                    url=url,
+                    status_code=403,
+                    label="Forbidden",
+                    attempts=1,
+                )
+            return _make_books_html("£15.00", "£19.00")
+
+        summary = pipeline.run_pipeline([url_bad, url_ok], settings=cfg_partial, fetch_fn=partial_fetch)
+        assert summary["status"] == "partial"
+        assert summary["succeeded_jobs"] == 1
+        assert summary["failed_jobs"] == 1
+        assert summary["saved_snapshots"] == 2
+
+        conn = db.get_connection(db_partial)
+        try:
+            row = conn.execute("SELECT status FROM scrape_runs WHERE id = ?", (summary["run_id"],)).fetchone()
+            assert row["status"] == "completed"
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 2
+        finally:
+            conn.close()
+
+        # Mid-job savepoint rollback: first record valid, second record triggers ValueError.
+        db_sp = tmp_path / "savepoint.db"
+        cfg_sp = config.Settings(db_path=str(db_sp), target_country="GB", log_path="")
+
+        def bad_clean(records: Any, country: str, **kw: Any) -> list[dict[str, Any]]:
+            return [
+                {"url": "https://books.toscrape.com/a", "title": "A", "price": 10.0, "currency": "GBP", "rating": 3, "country": country},
+                {"url": "https://books.toscrape.com/b", "title": "B", "price": -5.0, "currency": "GBP", "rating": 3, "country": country},
+            ]
+
+        failed_summary = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_sp,
+            fetch_fn=lambda url, **kw: "<html></html>",
+            parse_fn=lambda html, base: [{}],
+            clean_fn=bad_clean,
+        )
+        assert failed_summary["status"] == "failed"
+        assert failed_summary["saved_snapshots"] == 0
+
+        conn = db.get_connection(db_sp)
+        try:
+            row = conn.execute("SELECT status FROM scrape_runs WHERE id = ?", (failed_summary["run_id"],)).fetchone()
+            assert row["status"] == "failed"
+            assert conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_dry_run_makes_no_calls_and_creates_no_db(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "never_created.db"
+        cfg = config.Settings(
+            db_path=str(db_file),
+            proxy_url="http://bob:pw@proxy.example:8080",
+            target_country="US",
+            log_path="",
+        )
+        called = False
+
+        def fail_if_called(*args: Any, **kwargs: Any) -> str:
+            nonlocal called
+            called = True
+            raise AssertionError("fetch_fn must not be called in dry_run")
+
+        summary = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg,
+            dry_run=True,
+            fetch_fn=fail_if_called,
+        )
+
+        assert not called
+        assert not db_file.exists()
+        assert summary["status"] == "dry_run"
+        assert summary["run_id"] is None
+        assert summary["jobs"][0]["proxy"] == {
+            "http": "http://***@proxy.example:8080",
+            "https": "http://***@proxy.example:8080",
+        }
+        assert "bob" not in json.dumps(summary)
+        assert "pw@" not in json.dumps(summary)
+
+    def test_session_lifecycle(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        class FakeSession:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        # Caller-supplied session must NOT be closed.
+        caller_session = FakeSession()
+        cfg = config.Settings(db_path=str(tmp_path / "sess1.db"), target_country="GB", log_path="")
+        seen_sessions: list[Any] = []
+
+        def fake_fetch_page(url: str, *, session: Any = None, **kw: Any) -> str:
+            seen_sessions.append(session)
+            return _make_books_html("£10.00")
+
+        monkeypatch.setattr(pipeline, "fetch_page", fake_fetch_page)
+        pipeline.run_pipeline([BASE_CAT_URL], settings=cfg, session=caller_session)  # type: ignore[arg-type]
+        assert seen_sessions == [caller_session]
+        assert not caller_session.closed
+
+        # Pipeline-created session MUST be closed automatically.
+        created: list[FakeSession] = []
+
+        def fake_session_factory() -> FakeSession:
+            sess = FakeSession()
+            created.append(sess)
+            return sess
+
+        monkeypatch.setattr(pipeline.requests, "Session", fake_session_factory)
+        cfg2 = config.Settings(db_path=str(tmp_path / "sess2.db"), target_country="GB", log_path="")
+        pipeline.run_pipeline([BASE_CAT_URL], settings=cfg2)
+        assert len(created) == 1
+        assert created[0].closed
+
+
+class TestPipelineCLI:
+    def test_dry_run_and_log_file_none(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        db_file = tmp_path / "cli_dry.db"
+        env_file = tmp_path / "missing.env"
+        exit_code = pipeline.main(
+            [
+                "--dry-run",
+                "--country",
+                "GB",
+                "--env-file",
+                str(env_file),
+                "--db-path",
+                str(db_file),
+                "--log-file",
+                "none",
+            ]
+        )
+
+        captured = capsys.readouterr()
+        assert exit_code == 0
+        payload = json.loads(captured.out)
+        assert payload["status"] == "dry_run"
+        assert payload["target_country"] == "GB"
+        assert not db_file.exists()
+        assert not any(
+            isinstance(h, logging.FileHandler) for h in polite_fetcher.logger.handlers
+        )
+
+    def test_targets_file_utf8_sig_bom(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        targets_file = tmp_path / "targets.json"
+        targets_file.write_text(
+            json.dumps(
+                [
+                    {"url": BASE_CAT_URL, "country": "GB", "category": "Travel"},
+                    "https://books.toscrape.com/catalogue/category/books/mystery_3/index.html",
+                ]
+            ),
+            encoding="utf-8-sig",
+        )
+        exit_code = pipeline.main(
+            [
+                "--dry-run",
+                "--targets-file",
+                str(targets_file),
+                "--country",
+                "US",
+                "--env-file",
+                str(tmp_path / "missing.env"),
+                "--log-file",
+                "none",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert exit_code == 0
+        payload = json.loads(captured.out)
+        assert payload["planned_jobs"] == 2
+        assert payload["jobs"][0]["country"] == "GB"
+        assert payload["jobs"][0]["category"] == "Travel"
+        assert payload["jobs"][1]["country"] == "US"
+
+    def test_partial_failure_exits_1_with_json_on_stdout(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def fake_fetch_page(url: str, **kw: Any) -> str:
+            if "bad_1" in url:
+                raise RuntimeError("boom via http://u:p@host:8080")
+            return _make_books_html("£11.00")
+
+        monkeypatch.setattr(pipeline, "fetch_page", fake_fetch_page)
+        exit_code = pipeline.main(
+            [
+                "--url",
+                "https://books.toscrape.com/bad_1",
+                "--url",
+                BASE_CAT_URL,
+                "--country",
+                "GB",
+                "--env-file",
+                str(tmp_path / "missing.env"),
+                "--db-path",
+                str(tmp_path / "partial_cli.db"),
+                "--log-file",
+                "none",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert exit_code == 1
+        payload = json.loads(captured.out)
+        assert payload["status"] == "partial"
+        assert "u:p@" not in captured.out
+        assert "http://***@host:8080" in captured.out
+
+    def test_invalid_country_missing_and_non_list_targets_file_exit_2(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        env_file = str(tmp_path / "missing.env")
+
+        code1 = pipeline.main(["--dry-run", "--country", "USA", "--env-file", env_file, "--log-file", "none"])
+        out1 = capsys.readouterr()
+        assert code1 == 2
+        assert out1.out == ""
+        assert "Traceback" not in out1.err
+
+        code2 = pipeline.main(
+            ["--dry-run", "--targets-file", str(tmp_path / "nope.json"), "--env-file", env_file, "--log-file", "none"]
+        )
+        out2 = capsys.readouterr()
+        assert code2 == 2
+        assert out2.out == ""
+        assert "Traceback" not in out2.err
+
+        bad_targets = tmp_path / "bad.json"
+        bad_targets.write_text('{"url": "https://books.toscrape.com/"}', encoding="utf-8")
+        code3 = pipeline.main(
+            ["--dry-run", "--targets-file", str(bad_targets), "--env-file", env_file, "--log-file", "none"]
+        )
+        out3 = capsys.readouterr()
+        assert code3 == 2
+        assert out3.out == ""
+        assert "Traceback" not in out3.err
+
+
+def test_import_has_no_side_effects() -> None:
+    repo_root = str(config.REPO_ROOT)
+    script = (
+        "import logging, pathlib, sys; "
+        f"sys.path.insert(0, {repo_root!r}); "
+        "import config, pipeline; "
+        "from fetcher import fetcher; "
+        "root_handlers = len(logging.getLogger().handlers); "
+        "fetcher_handlers = len(fetcher.logger.handlers); "
+        "db_exists = (config.REPO_ROOT / 'data' / 'not_alone.db').exists(); "
+        "log_exists = (config.REPO_ROOT / 'logs' / 'pipeline.log').exists(); "
+        "assert root_handlers == 0, root_handlers; "
+        "assert fetcher_handlers == 0, fetcher_handlers; "
+        "assert not db_exists; "
+        "assert not log_exists"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
