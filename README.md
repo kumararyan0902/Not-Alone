@@ -45,7 +45,8 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   ├── test_database.py
 │   ├── test_fetch_page.py
 │   ├── test_fetcher.py
-│   └── test_parser.py
+│   ├── test_parser.py
+│   └── test_proxy_manager.py
 ├── .env.example
 ├── .gitignore
 ├── config.py
@@ -105,8 +106,8 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 The flat top-level package layout intentionally keeps active vertical-slice modules alongside planned stubs until later phases replace or integrate them:
 
-- Active slices: `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
-- Planned stubs: `fetcher/proxy_manager.py` and `parser/parser.py` (specifies `"lxml"` for future full-site parsing).
+- Active slices: `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
+- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing).
 
 ## Roadmap
 
@@ -116,7 +117,7 @@ The flat top-level package layout intentionally keeps active vertical-slice modu
 - [x] **Phase 3:** Cleaning, normalization & deduplication (`cleaner/cleaner.py`)
 - [x] **Phase 4:** SQLite history storage (`db/schema.sql`, `db/database.py`)
 - [x] **Phase 5:** Robust/polite fetching (`fetcher/fetcher.py`)
-- [ ] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
+- [x] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
 - [ ] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
 - [ ] **Phase 8:** Streamlit dashboard (`app/dashboard.py`)
 - [ ] **Phase 9:** Review sentiment & AI summary (`analysis/sentiment.py`)
@@ -382,6 +383,48 @@ Fetch pages politely with `robots.txt` checking and caching, per-host rate limit
 | `2` | Invalid URL or exhausted network/timeout error (`FetchNetworkError`). |
 | `3` | Blocked or unreachable `robots.txt` (`RobotsDisallowedError`), or `--check-robots-only` reported `allowed: false`. |
 | `4` | Invalid CLI parameter (`ValueError`) or file/log I/O error (`OSError`). |
+
+## Phase 6
+
+Build credential-safe `requests` proxy mappings, apply provider-neutral geo-targeting templates, rotate country-tagged proxy pools with thread-safe round-robin selection, detect optional SOCKS support, and verify egress IPs using `fetcher/proxy_manager.py` (Python standard library only, with lazy reuse of `fetcher.fetcher.fetch_page` only inside `verify_proxy_ip()` / `check-ip`).
+
+### Proxy Design & Security Notes
+
+- **Both `"http"` and `"https"` keys are always populated:** Ensures HTTP → HTTPS redirects stay routed through the same proxy instead of leaking direct traffic.
+- **Credentials live percent-encoded inside the proxy URL (never `auth=`):** Explicit `proxy_user` and `proxy_pass` are encoded with `urllib.parse.quote(..., safe="")` after template substitution. Pre-encoded credentials embedded directly inside `proxy_url` are preserved verbatim when `proxy_user` is blank so passwords like `p%40ss` are not double-encoded.
+- **`socks5h://` vs `socks5://`:** `socks5h://` delegates DNS resolution to the proxy server (avoiding local DNS leaks), whereas `socks5://` resolves hostnames locally before tunneling. Both require the optional dependency `pip install "requests[socks]"`, detected lazily via `check_socks_dependency()` without modifying `requirements.txt`.
+- **Provider-neutral geo-targeting:** Supports `{country}` (lowercase) and `{COUNTRY}` (uppercase) placeholders in `proxy_user`, embedded URL credentials, path, and query, plus `CC=url` country-tagged pools. Standard proxy URLs without placeholders are left unchanged (no vendor-specific suffixes invented). Asking for a country absent from a pool falls back only to untagged global entries when `allow_global_fallback=True`, and **never** silently returns a proxy tagged for a different country.
+- **Secret-safe redaction & rotation keys:** `redact_proxy_url()` / `redact_proxy_dict()` mask credentials as `***@host[:port]`, internal `_ROTATION_INDEX` keys hash pool entries with SHA-256 so plaintext credentials are never stored in memory keys, and the CLI never exposes an unmasked secret-printing flag.
+- **Environment fallbacks:** CLI flags fall back to process environment variables (`PROXY_URL`, `PROXY_USER`, `PROXY_PASS`, `TARGET_COUNTRY`, `PROXY_POOL`) only when the corresponding flag is omitted. Automatic `.env` file loading arrives in Phase 7 (`config.py`).
+
+### Run (PowerShell)
+
+```powershell
+# Build and print a redacted proxy mapping (exit 0)
+.\.venv\Scripts\python.exe -m fetcher.proxy_manager build --proxy-url http://proxy.example:8080 --proxy-user "user-{country}" --proxy-pass "p@ss:1" --country US
+
+# Rotate 3 times across US-tagged entries (order: us1, us2, us1)
+.\.venv\Scripts\python.exe -m fetcher.proxy_manager rotate --pool "US=http://us1.example:8080,US=http://us2.example:8080,GB=http://gb1.example:8080" --country US --count 3
+
+# Fail cleanly when a country has no matching proxy and fallback is disabled (exit 3)
+.\.venv\Scripts\python.exe -m fetcher.proxy_manager rotate --pool "US=http://us1.example:8080,GB=http://gb1.example:8080" --country JP --strict-country
+
+# Verify direct egress IP via the default IP-echo service (https://httpbin.org/ip)
+.\.venv\Scripts\python.exe -m fetcher.proxy_manager check-ip
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Subcommand (`build`, `rotate`, `check-ip`) succeeded (redacted JSON printed to `stdout`). |
+| `1` | `check-ip` fetch/HTTP/robots/unexpected error (redacted error printed to `stderr`, empty `stdout`). |
+| `2` | Invalid proxy URL, country code, count, timeout, placeholder, or CLI argument (`ValueError` / parser error). |
+| `3` | Missing optional `requests[socks]` dependency (`RuntimeError`) or no matching proxy in pool for `rotate`. |
+
+### Proxy Testing Ethics
+
+Test proxy configurations only against targets that permit automated access, dedicated IP-echo services such as `https://httpbin.org/ip`, or your own local test server.
 
 ## Ethics
 
