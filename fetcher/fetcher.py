@@ -352,7 +352,7 @@ def configure_logging(
     log_file: str | Path | None = DEFAULT_LOG_PATH,
     level: int = logging.INFO,
 ) -> logging.Logger:
-    """Configure stderr and optional UTF-8 file logging for ``fetcher.fetcher``."""
+    """Configure stderr and optional UTF-8 file logging for fetcher and pipeline."""
     formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 
     file_handler: logging.FileHandler | None = None
@@ -363,20 +363,26 @@ def configure_logging(
         file_handler.setFormatter(formatter)
         setattr(file_handler, _HANDLER_ATTR, True)
 
-    for existing in list(logger.handlers):
-        if getattr(existing, _HANDLER_ATTR, False):
-            logger.removeHandler(existing)
-            existing.close()
+    target_loggers = (logger, logging.getLogger("pipeline"))
+    closed_ids: set[int] = set()
+    for target in target_loggers:
+        for existing in list(target.handlers):
+            if getattr(existing, _HANDLER_ATTR, False):
+                target.removeHandler(existing)
+                if id(existing) not in closed_ids:
+                    existing.close()
+                    closed_ids.add(id(existing))
 
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setFormatter(formatter)
     setattr(stderr_handler, _HANDLER_ATTR, True)
 
-    logger.setLevel(level)
-    logger.propagate = False
-    logger.addHandler(stderr_handler)
-    if file_handler is not None:
-        logger.addHandler(file_handler)
+    for target in target_loggers:
+        target.setLevel(level)
+        target.propagate = False
+        target.addHandler(stderr_handler)
+        if file_handler is not None:
+            target.addHandler(file_handler)
     return logger
 
 

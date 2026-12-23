@@ -43,7 +43,7 @@ _COUNTRY_CODE_RE = re.compile(r"^[A-Za-z]{2}$")
 _URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/@\s]+)@")
 _WHITESPACE_RE = re.compile(r"\s")
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("pipeline")
 
 
 def _redact_text(text: str) -> str:

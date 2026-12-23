@@ -56,10 +56,14 @@ def _reset_proxy_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
     yield
     pm.reset_rotation_state()
-    for handler in list(polite_fetcher.logger.handlers):
-        if getattr(handler, "_not_alone_handler", False):
-            polite_fetcher.logger.removeHandler(handler)
-            handler.close()
+    closed_ids: set[int] = set()
+    for target in (polite_fetcher.logger, logging.getLogger("pipeline")):
+        for handler in list(target.handlers):
+            if getattr(handler, "_not_alone_handler", False):
+                target.removeHandler(handler)
+                if id(handler) not in closed_ids:
+                    handler.close()
+                    closed_ids.add(id(handler))
 
 
 class TestPlanJobs:
@@ -526,6 +530,41 @@ class TestPipelineCLI:
         assert code3 == 2
         assert out3.out == ""
         assert "Traceback" not in out3.err
+
+
+    def test_module_cli_logs_pipeline_error_to_file(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "log_err.db"
+        log_file = tmp_path / "pipeline.log"
+        env_file = tmp_path / "missing.env"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pipeline",
+                "--url",
+                BASE_CAT_URL,
+                "--country",
+                "JP",
+                "--proxy-pool",
+                "US=http://127.0.0.1:9",
+                "--strict-country",
+                "--env-file",
+                str(env_file),
+                "--db-path",
+                str(db_file),
+                "--log-file",
+                str(log_file),
+            ],
+            cwd=str(config.REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert log_file.is_file()
+        log_text = log_file.read_text(encoding="utf-8")
+        assert "| ERROR | pipeline | Job failed for" in log_text
+        assert "No proxy available for country JP" in log_text
 
 
 def test_import_has_no_side_effects() -> None:

@@ -110,13 +110,23 @@ def reset_fetcher_state() -> Iterator[None]:
     original_level = fetcher_module.logger.level
     original_propagate = fetcher_module.logger.propagate
 
+    pipeline_logger = logging.getLogger("pipeline")
+    original_pipeline_level = pipeline_logger.level
+    original_pipeline_propagate = pipeline_logger.propagate
+
     def _cleanup_handlers() -> None:
-        for handler in list(fetcher_module.logger.handlers):
-            if getattr(handler, "_not_alone_handler", False):
-                fetcher_module.logger.removeHandler(handler)
-                handler.close()
+        closed_ids: set[int] = set()
+        for target in (fetcher_module.logger, pipeline_logger):
+            for handler in list(target.handlers):
+                if getattr(handler, "_not_alone_handler", False):
+                    target.removeHandler(handler)
+                    if id(handler) not in closed_ids:
+                        handler.close()
+                        closed_ids.add(id(handler))
         fetcher_module.logger.setLevel(original_level)
         fetcher_module.logger.propagate = original_propagate
+        pipeline_logger.setLevel(original_pipeline_level)
+        pipeline_logger.propagate = original_pipeline_propagate
 
     _cleanup_handlers()
     try:
@@ -891,17 +901,23 @@ def test_configure_logging_writes_utf8_and_is_idempotent(tmp_path: Path) -> None
     log_path = tmp_path / "fetcher.log"
     log = configure_logging(log_file=log_path, level=logging.INFO)
     log = configure_logging(log_file=log_path, level=logging.INFO)
+    pipeline_log = logging.getLogger("pipeline")
     log.info("Price check: £51.77")
+    pipeline_log.error("Pipeline error check")
 
     for handler in list(log.handlers):
         handler.flush()
 
     tagged_handlers = [h for h in log.handlers if getattr(h, "_not_alone_handler", False)]
+    pipeline_tagged = [h for h in pipeline_log.handlers if getattr(h, "_not_alone_handler", False)]
     assert len(tagged_handlers) == 2  # exactly 1 stderr + 1 file handler
+    assert pipeline_tagged == tagged_handlers
+    assert pipeline_log.propagate is False
 
     lines = log_path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1
+    assert len(lines) == 2
     assert "£51.77" in lines[0]
+    assert "| ERROR | pipeline | Pipeline error check" in lines[1]
 
 
 # ---------------------------------------------------------------------------
