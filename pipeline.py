@@ -404,6 +404,10 @@ def run_pipeline(
                     # fetch_page returns decoded HTML str without the post-redirect URL,
                     # so pass job["url"] as base_url to parse_books.
                     raw_records = parser_impl(html, job["url"])
+                    if not raw_records:
+                        raise RuntimeError(
+                            f"Parsed 0 records from {_redact_text(job['url'])}"
+                        )
 
                     job_category = job["category"]
                     if job_category:
@@ -449,13 +453,27 @@ def run_pipeline(
                             commit=False,
                         )
                         saved_count += 1
-                    conn.execute("RELEASE SAVEPOINT pipeline_job")
-                    savepoint_active = False
-                    conn.commit()
 
                     raw_count = len(raw_records)
                     cleaned_count = len(cleaned)
                     dropped_count = (raw_count - cleaned_count) + skipped_no_url
+                    if saved_count == 0:
+                        job_result.update(
+                            {
+                                "raw_records": raw_count,
+                                "cleaned_records": cleaned_count,
+                                "dropped_records": dropped_count,
+                                "saved_snapshots": 0,
+                            }
+                        )
+                        raise RuntimeError(
+                            f"Saved 0 snapshots from {_redact_text(job['url'])} "
+                            f"(parsed={raw_count}, cleaned={cleaned_count}, dropped={dropped_count})"
+                        )
+
+                    conn.execute("RELEASE SAVEPOINT pipeline_job")
+                    savepoint_active = False
+                    conn.commit()
 
                     job_result.update(
                         {

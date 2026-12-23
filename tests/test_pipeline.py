@@ -327,6 +327,44 @@ class TestRunPipelineOffline:
         finally:
             conn.close()
 
+    def test_zero_parsed_or_saved_records_fails_job(self, tmp_path: Path) -> None:
+        db_parsed = tmp_path / "zero_parsed.db"
+        cfg_parsed = config.Settings(db_path=str(db_parsed), target_country="GB", log_path="")
+        summary_parsed = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_parsed,
+            fetch_fn=lambda url, **kw: "<html><body><p>Nothing here</p></body></html>",
+        )
+        assert summary_parsed["status"] == "failed"
+        assert summary_parsed["succeeded_jobs"] == 0
+        assert summary_parsed["failed_jobs"] == 1
+        assert summary_parsed["jobs"][0]["status"] == "failed"
+        assert "Parsed 0 records" in summary_parsed["jobs"][0]["error"]
+
+        db_saved = tmp_path / "zero_saved.db"
+        cfg_saved = config.Settings(db_path=str(db_saved), target_country="GB", log_path="")
+        summary_saved = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_saved,
+            fetch_fn=lambda url, **kw: "<html></html>",
+            parse_fn=lambda html, base: [
+                {"title": "No URL", "price": "£10.00", "rating": "Three", "url": None}
+            ],
+        )
+        assert summary_saved["status"] == "failed"
+        assert summary_saved["jobs"][0]["status"] == "failed"
+        assert summary_saved["jobs"][0]["raw_records"] == 1
+        assert summary_saved["jobs"][0]["saved_snapshots"] == 0
+        assert "Saved 0 snapshots" in summary_saved["jobs"][0]["error"]
+
+        conn = db.get_connection(db_saved)
+        try:
+            run = conn.execute("SELECT status FROM scrape_runs").fetchone()
+            assert run["status"] == "failed"
+            assert conn.execute("SELECT COUNT(*) FROM price_snapshots").fetchone()[0] == 0
+        finally:
+            conn.close()
+
     def test_dry_run_makes_no_calls_and_creates_no_db(self, tmp_path: Path) -> None:
         db_file = tmp_path / "never_created.db"
         cfg = config.Settings(
