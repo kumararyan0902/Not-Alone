@@ -389,6 +389,117 @@ class TestRunPipelineOffline:
         assert res_url["status"] == "failed"
         assert "Proxy URL is configured" in res_url["jobs"][0]["error"]
 
+    def test_proxy_failover_only_on_network_error_and_bounded(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger="pipeline")
+        pool = (
+            "GB=http://u1:pw1@gb1.example:8080,"
+            "GB=http://u2:pw2@gb2.example:8080,"
+            "GB=http://u3:pw3@gb3.example:8080,"
+            "US=http://us:pwus@us1.example:8080"
+        )
+        cfg = config.Settings(
+            db_path=str(tmp_path / "failover.db"),
+            proxy_pool=pool,
+            target_country="GB",
+            log_path="",
+        )
+        seen: list[str] = []
+
+        def flaky_fetch(url: str, *, proxy: dict[str, str] | None = None, **kw: Any) -> str:
+            assert proxy is not None
+            seen.append(proxy["https"])
+            if len(seen) < 3:
+                raise polite_fetcher.FetchNetworkError(
+                    f"network down via {proxy['https']}",
+                    url=url,
+                    attempts=1,
+                )
+            return _make_books_html("£18.00")
+
+        summary = pipeline.run_pipeline([BASE_CAT_URL], settings=cfg, fetch_fn=flaky_fetch)
+        assert summary["status"] == "completed"
+        assert summary["jobs"][0]["proxy_attempts"] == 3
+        assert seen == [
+            "http://u1:pw1@gb1.example:8080",
+            "http://u2:pw2@gb2.example:8080",
+            "http://u3:pw3@gb3.example:8080",
+        ]
+        assert not any("us1.example" in s for s in seen)
+        assert summary["jobs"][0]["proxy"] == {
+            "http": "http://***@gb3.example:8080",
+            "https": "http://***@gb3.example:8080",
+        }
+        combined_logs = "\n".join(r.getMessage() for r in caplog.records) + json.dumps(summary)
+        for secret in ("pw1", "pw2", "pw3", "pwus"):
+            assert secret not in combined_logs
+
+        # Bounded attempts even when pool has 5 eligible proxies.
+        pm.reset_rotation_state()
+        big_pool = ",".join(f"GB=http://gb{i}.example:8080" for i in range(1, 6))
+        cfg_big = config.Settings(
+            db_path=str(tmp_path / "failover_bound.db"),
+            proxy_pool=big_pool,
+            target_country="GB",
+            log_path="",
+        )
+        big_seen: list[str] = []
+
+        def always_net_err(url: str, *, proxy: dict[str, str] | None = None, **kw: Any) -> str:
+            assert proxy is not None
+            big_seen.append(proxy["https"])
+            raise polite_fetcher.FetchNetworkError("timeout", url=url, attempts=1)
+
+        bound_summary = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_big,
+            max_proxy_attempts=3,
+            fetch_fn=always_net_err,
+        )
+        assert bound_summary["status"] == "failed"
+        assert len(big_seen) == 3
+
+        # Do NOT switch proxies on HTTP 403, HTTP 429, or RobotsDisallowedError.
+        for err_factory in (
+            lambda u: polite_fetcher.FetchHTTPError("403", url=u, status_code=403, label="Forbidden", attempts=1),
+            lambda u: polite_fetcher.FetchHTTPError("429", url=u, status_code=429, label="Too Many Requests", attempts=1),
+            lambda u: polite_fetcher.RobotsDisallowedError("blocked", url=u, attempts=0),
+        ):
+            pm.reset_rotation_state()
+            attempts: list[str] = []
+
+            def fail_no_switch(url: str, *, proxy: dict[str, str] | None = None, **kw: Any) -> str:
+                assert proxy is not None
+                attempts.append(proxy["https"])
+                raise err_factory(url)
+
+            no_switch = pipeline.run_pipeline(
+                [BASE_CAT_URL],
+                settings=cfg,
+                fetch_fn=fail_no_switch,
+            )
+            assert no_switch["status"] == "failed"
+            assert len(attempts) == 1
+            assert no_switch["jobs"][0]["proxy_attempts"] == 1
+
+        # Network error switches to p2, then 403 stops without trying p3.
+        pm.reset_rotation_state()
+        mixed_seen: list[str] = []
+
+        def net_then_403(url: str, *, proxy: dict[str, str] | None = None, **kw: Any) -> str:
+            assert proxy is not None
+            mixed_seen.append(proxy["https"])
+            if len(mixed_seen) == 1:
+                raise polite_fetcher.FetchNetworkError("reset", url=url, attempts=1)
+            raise polite_fetcher.FetchHTTPError("403", url=url, status_code=403, label="Forbidden", attempts=1)
+
+        mixed_summary = pipeline.run_pipeline([BASE_CAT_URL], settings=cfg, fetch_fn=net_then_403)
+        assert mixed_summary["status"] == "failed"
+        assert len(mixed_seen) == 2
+
     def test_pagination_same_origin_max_pages_cycle_and_atomic_save(
         self,
         tmp_path: Path,

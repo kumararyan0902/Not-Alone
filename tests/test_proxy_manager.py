@@ -260,6 +260,19 @@ class TestPoolAndRotation:
         }
         assert pm.get_next_proxy(pool, "JP", allow_global_fallback=False) is None
 
+    def test_count_eligible_proxies_matches_selection_rules(self) -> None:
+        pool = [
+            "GB=http://gb1.example:8080",
+            "GB=http://gb2.example:8080",
+            "US=http://us1.example:8080",
+            "http://global.example:8080",
+        ]
+        assert pm.count_eligible_proxies(pool, "GB") == 2
+        assert pm.count_eligible_proxies(pool, "JP", allow_global_fallback=True) == 1
+        assert pm.count_eligible_proxies(pool, "JP", allow_global_fallback=False) == 0
+        assert pm.count_eligible_proxies(pool, "") == 4
+        assert pm.count_eligible_proxies([], "GB") == 0
+
     def test_never_falls_back_to_different_country(self) -> None:
         pool = ["US=http://us1.example:8080", "GB=http://gb1.example:8080"]
         assert pm.get_next_proxy(pool, "JP", allow_global_fallback=True) is None

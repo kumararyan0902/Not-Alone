@@ -280,16 +280,16 @@ def load_proxy_pool(raw_pool: str) -> list[ProxyEntry]:
     return entries
 
 
-def get_next_proxy(
+def _select_candidates(
     proxies: Sequence[ProxyEntry | Mapping[str, Any] | str] | None,
     country: str = "",
     *,
     allow_global_fallback: bool = True,
-) -> dict[str, str] | None:
-    """Select the next proxy via thread-safe round-robin for the requested country."""
-    if not proxies:
-        return None
+) -> tuple[str | None, list[ProxyEntry]]:
+    """Return ``(normalized_country, eligible_entries)`` for a proxy pool."""
     norm_country = _normalize_country(country)
+    if not proxies:
+        return (norm_country, [])
     entries = [parse_proxy_entry(item) for item in proxies]
     if norm_country is None:
         candidates = entries
@@ -297,8 +297,38 @@ def get_next_proxy(
         candidates = [entry for entry in entries if entry.country == norm_country]
         if not candidates and allow_global_fallback:
             candidates = [entry for entry in entries if entry.country is None]
-        if not candidates:
-            return None
+    return (norm_country, candidates)
+
+
+def count_eligible_proxies(
+    proxies: Sequence[ProxyEntry | Mapping[str, Any] | str] | None,
+    country: str = "",
+    *,
+    allow_global_fallback: bool = True,
+) -> int:
+    """Count proxies eligible for ``country`` without advancing rotation state."""
+    _, candidates = _select_candidates(
+        proxies,
+        country,
+        allow_global_fallback=allow_global_fallback,
+    )
+    return len(candidates)
+
+
+def get_next_proxy(
+    proxies: Sequence[ProxyEntry | Mapping[str, Any] | str] | None,
+    country: str = "",
+    *,
+    allow_global_fallback: bool = True,
+) -> dict[str, str] | None:
+    """Select the next proxy via thread-safe round-robin for the requested country."""
+    norm_country, candidates = _select_candidates(
+        proxies,
+        country,
+        allow_global_fallback=allow_global_fallback,
+    )
+    if not candidates:
+        return None
 
     digests = tuple(
         hashlib.sha256(f"{e.country}|{e.url}|{e.user}".encode("utf-8")).hexdigest()

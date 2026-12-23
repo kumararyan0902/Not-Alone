@@ -27,10 +27,11 @@ from db.database import (
     start_scrape_run,
 )
 from fetcher.fetch_page import TIMEOUT_SECONDS
-from fetcher.fetcher import configure_logging, fetch_page
+from fetcher.fetcher import FetchNetworkError, configure_logging, fetch_page
 from fetcher.proxy_manager import (
     build_proxy_dict,
     check_socks_dependency,
+    count_eligible_proxies,
     get_next_proxy,
     load_proxy_pool,
     redact_proxy_dict,
@@ -42,6 +43,7 @@ from parser.books import (
 )
 
 DEFAULT_TARGETS: tuple[str, ...] = (DEFAULT_BOOK_URL,)
+DEFAULT_MAX_PROXY_ATTEMPTS = 3
 
 _COUNTRY_CODE_RE = re.compile(r"^[A-Za-z]{2}$")
 _URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/@\s]+)@")
@@ -53,6 +55,13 @@ logger = logging.getLogger("pipeline")
 def _redact_text(text: str) -> str:
     """Scrub embedded ``scheme://user:pass@`` substrings from text."""
     return _URL_CREDS_RE.sub(r"\1***@", text)
+
+
+def _proxy_key(proxy: Mapping[str, str] | None) -> tuple[tuple[str, str], ...]:
+    """Return a hashable comparison key for a proxy mapping."""
+    if not proxy:
+        return ()
+    return tuple(sorted((str(k), str(v)) for k, v in proxy.items()))
 
 
 def _normalize_country(value: Any, *, field_name: str = "country") -> str | None:
@@ -246,6 +255,7 @@ def run_pipeline(
     backoff_factor: float = 1.0,
     jitter_seconds: float = 0.5,
     max_pages: int = 5,
+    max_proxy_attempts: int = DEFAULT_MAX_PROXY_ATTEMPTS,
     captured_at: str | None = None,
     notes: str | None = None,
     dry_run: bool = False,
@@ -281,6 +291,9 @@ def run_pipeline(
     valid_backoff = _validate_non_negative_float(backoff_factor, name="backoff_factor")
     valid_jitter = _validate_non_negative_float(jitter_seconds, name="jitter_seconds")
     valid_max_pages = _validate_positive_int(max_pages, name="max_pages")
+    valid_max_proxy_attempts = _validate_positive_int(
+        max_proxy_attempts, name="max_proxy_attempts"
+    )
 
     raw_pool = cfg.proxy_pool if proxy_pool is None else proxy_pool
     if raw_pool.strip():
@@ -350,6 +363,7 @@ def run_pipeline(
                         else ("proxy" if safe_proxy is not None else "direct")
                     ),
                     "proxy": safe_proxy,
+                    "proxy_attempts": 0,
                     "pages_fetched": 0,
                     "raw_records": 0,
                     "cleaned_records": 0,
@@ -410,6 +424,7 @@ def run_pipeline(
                     "status": "pending",
                     "route": None,
                     "proxy": None,
+                    "proxy_attempts": 0,
                     "pages_fetched": 0,
                     "raw_records": 0,
                     "cleaned_records": 0,
@@ -424,6 +439,21 @@ def run_pipeline(
                     job_result["route"] = route
                     job_result["proxy"] = redact_proxy_dict(proxy)
 
+                    eligible_count = (
+                        count_eligible_proxies(
+                            pool_entries,
+                            job["country"],
+                            allow_global_fallback=not strict_country,
+                        )
+                        if pool_entries
+                        else 1
+                    )
+                    proxy_attempt_limit = (
+                        min(eligible_count, valid_max_proxy_attempts)
+                        if pool_entries
+                        else 1
+                    )
+
                     current_url = job["url"]
                     base_origin = _origin_key(job["url"])
                     visited_urls: set[str] = set()
@@ -435,32 +465,70 @@ def run_pipeline(
                             break
                         visited_urls.add(current_url)
 
-                        if fetch_fn is None:
-                            check_socks_dependency(proxy)
-                            html = fetch_page(
-                                current_url,
-                                proxy=proxy,
-                                timeout=valid_timeout,
-                                rate_limit_seconds=valid_rate_limit,
-                                max_retries=valid_max_retries,
-                                backoff_factor=valid_backoff,
-                                jitter_seconds=valid_jitter,
-                                respect_robots=respect_robots,
-                                session=active_session,
-                            )
-                        else:
-                            html = fetch_fn(
-                                current_url,
-                                proxy=proxy,
-                                timeout=valid_timeout,
-                                rate_limit_seconds=valid_rate_limit,
-                                max_retries=valid_max_retries,
-                                backoff_factor=valid_backoff,
-                                jitter_seconds=valid_jitter,
-                                respect_robots=respect_robots,
-                                session=active_session,
-                            )
+                        active_proxy = proxy
+                        tried_proxy_keys: set[tuple[tuple[str, str], ...]] = set()
+                        html: str | None = None
+                        for proxy_attempt in range(1, proxy_attempt_limit + 1):
+                            tried_proxy_keys.add(_proxy_key(active_proxy))
+                            job_result["proxy"] = redact_proxy_dict(active_proxy)
+                            job_result["proxy_attempts"] += 1
+                            try:
+                                if fetch_fn is None:
+                                    check_socks_dependency(active_proxy)
+                                    html = fetch_page(
+                                        current_url,
+                                        proxy=active_proxy,
+                                        timeout=valid_timeout,
+                                        rate_limit_seconds=valid_rate_limit,
+                                        max_retries=valid_max_retries,
+                                        backoff_factor=valid_backoff,
+                                        jitter_seconds=valid_jitter,
+                                        respect_robots=respect_robots,
+                                        session=active_session,
+                                    )
+                                else:
+                                    html = fetch_fn(
+                                        current_url,
+                                        proxy=active_proxy,
+                                        timeout=valid_timeout,
+                                        rate_limit_seconds=valid_rate_limit,
+                                        max_retries=valid_max_retries,
+                                        backoff_factor=valid_backoff,
+                                        jitter_seconds=valid_jitter,
+                                        respect_robots=respect_robots,
+                                        session=active_session,
+                                    )
+                                proxy = active_proxy
+                                break
+                            except FetchNetworkError as exc:
+                                if not pool_entries or proxy_attempt >= proxy_attempt_limit:
+                                    raise
+                                next_proxy: dict[str, str] | None = None
+                                for _ in range(eligible_count):
+                                    candidate = get_next_proxy(
+                                        pool_entries,
+                                        job["country"],
+                                        allow_global_fallback=not strict_country,
+                                    )
+                                    if candidate is None:
+                                        break
+                                    if _proxy_key(candidate) not in tried_proxy_keys:
+                                        next_proxy = candidate
+                                        break
+                                if next_proxy is None:
+                                    raise
+                                logger.warning(
+                                    "Network error for %s via %s (%s); switching to next eligible proxy %s (%d/%d)",
+                                    _redact_text(current_url),
+                                    redact_proxy_dict(active_proxy),
+                                    _redact_text(str(exc)),
+                                    redact_proxy_dict(next_proxy),
+                                    proxy_attempt + 1,
+                                    proxy_attempt_limit,
+                                )
+                                active_proxy = next_proxy
 
+                        assert html is not None
                         pages_fetched += 1
                         job_result["pages_fetched"] = pages_fetched
                         # fetch_page returns decoded HTML str without the post-redirect URL,
