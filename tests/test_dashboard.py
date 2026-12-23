@@ -515,6 +515,27 @@ def test_execute_scrape_job_delegates_and_redacts_errors() -> None:
     assert "http://***@proxy:8080/path" in err_summary["error"]
     assert "alice:secret" not in err_summary["errors"][0]["error"]
 
+    def _sqlite_failing_pipeline(_targets, **_kwargs):
+        raise sqlite3.OperationalError(
+            "database is locked via http://alice:secret@proxy:8080/path"
+        )
+
+    db_err_summary = dashboard.execute_scrape_job(
+        preset_label="Books homepage (page 1, 20 books)",
+        custom_url="",
+        country="GB",
+        category_input="",
+        db_path="temp.db",
+        settings=cfg,
+        pipeline_fn=_sqlite_failing_pipeline,
+    )
+    assert db_err_summary["status"] == "error"
+    assert db_err_summary["saved_snapshots"] == 0
+    assert db_err_summary["failed_jobs"] == 1
+    assert "database is locked" in db_err_summary["error"]
+    assert "alice:secret" not in db_err_summary["error"]
+    assert "http://***@proxy:8080/path" in db_err_summary["error"]
+
 
 def test_import_dashboard_has_no_db_or_log_side_effects(tmp_path: Path) -> None:
     target_db = tmp_path / "should_not_exist.db"

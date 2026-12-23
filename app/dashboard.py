@@ -633,7 +633,7 @@ def execute_scrape_job(
             respect_robots=respect_robots,
             dry_run=dry_run,
         )
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
         safe_error = _redact_text(str(exc)) or exc.__class__.__name__
         return {
             "status": "error",

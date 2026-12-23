@@ -581,10 +581,12 @@ def run_pipeline(
                     saved_count = 0
                     skipped_no_url = 0
                     for record in cleaned:
+                        raw_source_url = (
+                            record.get("source_url") if isinstance(record, Mapping) else None
+                        )
                         raw_url = (
-                            record.get("source_url")
-                            if isinstance(record, Mapping)
-                            and record.get("source_url") is not None
+                            raw_source_url
+                            if isinstance(raw_source_url, str) and raw_source_url.strip()
                             else (record.get("url") if isinstance(record, Mapping) else None)
                         )
                         if not (isinstance(raw_url, str) and raw_url.strip()):

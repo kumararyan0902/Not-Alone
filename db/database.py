@@ -364,12 +364,9 @@ def save_product_snapshot(
     if not isinstance(product, Mapping):
         raise ValueError("product record must be a mapping")
 
-    raw_url = (
-        product.get("source_url")
-        if product.get("source_url") is not None
-        else product.get("url")
+    source_url = _clean_optional_str(product.get("source_url")) or _clean_optional_str(
+        product.get("url")
     )
-    source_url = _clean_optional_str(raw_url)
     if source_url is None:
         raise ValueError("product record requires a non-empty 'url' or 'source_url'")
 

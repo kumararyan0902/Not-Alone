@@ -34,9 +34,15 @@ def test_defaults_when_env_missing_and_env_cleared(tmp_path: Path) -> None:
     assert settings.proxy_user == ""
     assert settings.proxy_pass == ""
     assert settings.proxy_pool == ""
-    assert settings.target_country == "US"
+    assert settings.target_country == "GB"
     assert settings.db_path == str(config.REPO_ROOT / "data" / "not_alone.db")
     assert settings.log_path == str(config.REPO_ROOT / "logs" / "pipeline.log")
+
+
+def test_env_example_documents_gb_default_and_log_path() -> None:
+    env_example = (config.REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "TARGET_COUNTRY=GB" in env_example.splitlines()
+    assert "LOG_PATH=logs/pipeline.log" in env_example.splitlines()
 
 
 def test_loads_utf8_sig_bom_env_without_mutating_os_environ(tmp_path: Path) -> None:

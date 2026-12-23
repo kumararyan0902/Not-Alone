@@ -352,6 +352,23 @@ def test_save_product_snapshot_accepts_phase3_url_and_schema_source_url(
     assert snapshots[1]["country"] == "GB"
 
 
+def test_save_product_snapshot_blank_source_url_falls_back_to_url(
+    conn: sqlite3.Connection,
+) -> None:
+    s1 = save_product_snapshot(
+        conn,
+        {**_sample_cleaned_product(url=BOOK_URL_1), "source_url": ""},
+        captured_at="2026-12-24T00:00:00Z",
+    )
+    s2 = save_product_snapshot(
+        conn,
+        {**_sample_cleaned_product(url=BOOK_URL_2), "source_url": "   "},
+        captured_at="2026-12-24T00:01:00Z",
+    )
+    urls = {row["snapshot_id"]: row["source_url"] for row in get_price_history(conn)}
+    assert urls == {s1: BOOK_URL_1, s2: BOOK_URL_2}
+
+
 def test_save_product_snapshot_route_validation_and_migration(
     tmp_path: Path,
     conn: sqlite3.Connection,

@@ -115,6 +115,53 @@ class TestPlanJobs:
 
 
 class TestRunPipelineOffline:
+    def test_blank_source_url_falls_back_to_url(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "blank_source.db"
+        cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+
+        def clean_with_blank_source(records: Any, country: str, **kw: Any) -> list[dict[str, Any]]:
+            return [
+                {
+                    "source_url": "   ",
+                    "url": "https://books.toscrape.com/catalogue/fallback-1/index.html",
+                    "title": "Fallback Book",
+                    "price": 12.0,
+                    "currency": "GBP",
+                    "rating": 4,
+                    "country": country,
+                },
+                {
+                    "source_url": "",
+                    "url": "https://books.toscrape.com/catalogue/fallback-2/index.html",
+                    "title": "Fallback Book 2",
+                    "price": 14.0,
+                    "currency": "GBP",
+                    "rating": 5,
+                    "country": country,
+                },
+            ]
+
+        summary = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg,
+            fetch_fn=lambda url, **kw: _make_books_html("£12.00"),
+            clean_fn=clean_with_blank_source,
+        )
+        assert summary["status"] == "completed"
+        assert summary["saved_snapshots"] == 2
+
+        conn = db.get_connection(db_file)
+        try:
+            saved_urls = sorted(
+                row["source_url"] for row in db.get_price_history(conn)
+            )
+            assert saved_urls == [
+                "https://books.toscrape.com/catalogue/fallback-1/index.html",
+                "https://books.toscrape.com/catalogue/fallback-2/index.html",
+            ]
+        finally:
+            conn.close()
+
     def test_availability_flows_from_card_to_db(self, tmp_path: Path) -> None:
         html = """
         <html><body>

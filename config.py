@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_ENV_PATH = REPO_ROOT / ".env"
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "not_alone.db"
 DEFAULT_LOG_PATH = REPO_ROOT / "logs" / "pipeline.log"
-DEFAULT_TARGET_COUNTRY = "US"
+DEFAULT_TARGET_COUNTRY = "GB"
 
 _COUNTRY_CODE_RE = re.compile(r"^[A-Za-z]{2}$")
 _URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/@\s]+)@")
@@ -43,7 +43,7 @@ def _resolve_path(raw_path: str | Path | None, default_path: Path) -> str:
 
 
 def _normalize_country(raw_country: str | None) -> str:
-    """Validate and uppercase a 2-letter ISO country code (blank defaults to US)."""
+    """Validate and uppercase a 2-letter ISO country code (blank defaults to GB)."""
     if raw_country is None:
         return DEFAULT_TARGET_COUNTRY
     cleaned = str(raw_country).strip()
