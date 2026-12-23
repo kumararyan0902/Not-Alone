@@ -43,6 +43,7 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   ├── test_books.py
 │   ├── test_cleaner.py
 │   ├── test_config.py
+│   ├── test_dashboard.py
 │   ├── test_database.py
 │   ├── test_fetch_page.py
 │   ├── test_fetcher.py
@@ -98,18 +99,20 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
    python -m pytest -m live -v
    ```
 
-5. **Run the dashboard (once implemented)**
+5. **Run the dashboard**
 
-   ```bash
-   streamlit run app/dashboard.py
+   ```powershell
+   .\.venv\Scripts\streamlit.exe run app/dashboard.py
+   # Or equivalently:
+   .\.venv\Scripts\python.exe -m streamlit run app/dashboard.py
    ```
 
 ### Module Layout Notes
 
 The flat top-level package layout intentionally keeps active vertical-slice modules alongside planned stubs until later phases replace or integrate them:
 
-- Active slices: `config.py` (uses pinned `python-dotenv` via `dotenv_values`), `pipeline.py` (orchestrates Phases 2–6), `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
-- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing). `lxml`, `pandas`, and `streamlit` remain unpinned in `requirements.txt` until Phases 8–9.
+- Active slices: `config.py` (uses pinned `python-dotenv` via `dotenv_values`), `pipeline.py` (orchestrates Phases 2–6), `app/dashboard.py` (Phase 8 Streamlit UI using pinned `pandas==3.1.2` and `streamlit==1.68.0`), `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
+- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing) and `analysis/sentiment.py` (Phase 9). Only `lxml` remains unpinned in `requirements.txt` until `parser/parser.py` is implemented.
 
 ## Roadmap
 
@@ -121,7 +124,7 @@ The flat top-level package layout intentionally keeps active vertical-slice modu
 - [x] **Phase 5:** Robust/polite fetching (`fetcher/fetcher.py`)
 - [x] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
 - [x] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
-- [ ] **Phase 8:** Streamlit dashboard (`app/dashboard.py`)
+- [x] **Phase 8:** Streamlit dashboard (`app/dashboard.py`)
 - [ ] **Phase 9:** Review sentiment & AI summary (`analysis/sentiment.py`)
 - [ ] **Phase 10:** Resume polish & deployment
 
@@ -471,6 +474,41 @@ Load `.env` settings safely with `config.py` and run the entire scraping, parsin
 | `1` | One or more jobs failed (`"partial"` or `"failed"`); JSON summary still written to `stdout` for inspection. |
 | `2` | Invalid CLI flag, config value, or missing/invalid `--targets-file` JSON (`stdout` empty, redacted error on `stderr`). |
 | `3` | Logging/file `OSError` or `sqlite3.Error` outside per-job handling (`stdout` empty, redacted error on `stderr`). |
+
+## Phase 8
+
+Visualize stored SQLite price snapshots, cross-country comparisons, price changes, and scrape run logs—and trigger pipeline runs directly—using the Streamlit dashboard in `app/dashboard.py` (backed by pinned `pandas==3.1.2` and `streamlit==1.68.0`).
+
+### Launch (PowerShell)
+
+```powershell
+# Recommended on Windows PowerShell
+.\.venv\Scripts\streamlit.exe run app/dashboard.py
+
+# Equivalent module invocation
+.\.venv\Scripts\python.exe -m streamlit run app/dashboard.py
+```
+
+### Features
+
+- **Read-only DB loading & safe empty state:** Checks `Path.is_file()` before opening SQLite, so launching on a fresh clone never creates `data/` or an empty `.db` file. Displays friendly onboarding instructions when the DB is missing, uninitialized, or empty, plus a redacted error banner if a DB or `.env` cannot be read.
+- **Curated targets & scrape form:** Sidebar `Run Scrape` form exposes curated verified presets (`Travel category (11 books)` and `Books homepage (page 1, 20 books)`) plus an optional validated `Custom HTTP(S) URL`, country code (default `GB`), optional category label, `Respect robots.txt`, and `Dry run` preview.
+- **Filters & KPIs:** Multiselect country and category filters (mapping missing values to `"Uncategorized"`), literal case-insensitive title/URL search (regex metacharacters safe), inclusive date-range filtering, and a `Changed prices only` toggle drive 4 KPI cards (`Tracked Products`, `Price Snapshots`, `Countries`, `Price Changes`).
+- **Comparison & history tabs:**
+  - *Overview & Comparison:* latest snapshot per `(product, country)`, currency-separated cross-country pivot table (unlocked when ≥2 countries exist), and latest-vs-previous price changes.
+  - *Price History:* deduplicated product selector, trend line chart with mixed-currency warning, filtered snapshots table, and UTF-8 CSV download.
+  - *Scrape Runs:* last 20 `scrape_runs` rows plus the latest redacted scrape summary expander.
+- **Redacted config panel:** Displays `settings.to_safe_dict()` in the sidebar and scrubs embedded `scheme://user:pass@` credentials from all error surfaces.
+
+### Caching Strategy
+
+- Database reads go through `@st.cache_data` keyed on `(db_path, exists, mtime_ns, size)` via `get_db_file_signature()`, so external CLI runs automatically invalidate stale views as soon as the SQLite file changes on disk.
+- Successful live scrapes (`"completed"` or `"partial"` when `dry_run=False`) also call `st.cache_data.clear()` immediately so the updated snapshots render on the same run.
+
+### Deployment & Portfolio Hygiene
+
+- Local SQLite (`data/not_alone.db`) works cleanly for local development and demos. For hosted deployments such as Streamlit Community Cloud, Phase 10 can ship a small seeded demo database or connect a hosted Postgres instance.
+- If publishing a public instance, restrict scraping controls to curated permitted targets (or read-only demo mode) rather than exposing arbitrary open URL scraping.
 
 ## Ethics
 
