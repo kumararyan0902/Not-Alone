@@ -13,9 +13,10 @@ import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from analysis.sentiment import score_reviews
 from app import dashboard
 from config import Settings
-from db.database import get_connection, init_db, save_products_batch
+from db.database import get_connection, init_db, save_products_batch, save_reviews
 from parser.books import DEFAULT_URL as DEFAULT_BOOK_URL
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -558,3 +559,122 @@ def test_apptest_populated_state_renders_kpis_tabs_and_tables(
     }
     assert len(at.dataframe) >= 3
     assert any("Mixed currencies" in w.value for w in at.warning)
+
+
+def test_load_dashboard_data_reviews_absent_and_present(tmp_path: Path) -> None:
+    no_reviews_db = _seed_sample_db(tmp_path / "no_reviews.db")
+    with contextlib.closing(sqlite3.connect(no_reviews_db)) as conn:
+        conn.execute("DROP TABLE reviews")
+        conn.commit()
+
+    absent = dashboard.load_dashboard_data(no_reviews_db)
+    assert absent["exists"] is True
+    assert absent["has_schema"] is True
+    assert absent["error"] is None
+    assert absent["reviews_df"].empty
+    assert list(absent["reviews_df"].columns) == dashboard.REVIEWS_COLUMNS
+
+    with_reviews_db = _seed_sample_db(tmp_path / "with_reviews.db")
+    with contextlib.closing(get_connection(with_reviews_db)) as conn:
+        product_id = int(
+            conn.execute(
+                "SELECT id FROM products WHERE source_url = ?",
+                ("https://books.toscrape.com/catalogue/book-a_1/index.html",),
+            ).fetchone()["id"]
+        )
+        scored = score_reviews(
+            [
+                {
+                    "reviewer": "Synthetic Reviewer",
+                    "rating": 5,
+                    "text": "Great book, crisp print and fast shipping!",
+                    "reviewed_at": "2026-01-12T15:00:00Z",
+                }
+            ]
+        )
+        save_reviews(conn, product_id, scored)
+
+    present = dashboard.load_dashboard_data(with_reviews_db)
+    assert list(present["reviews_df"].columns) == dashboard.REVIEWS_COLUMNS
+    assert len(present["reviews_df"]) == 1
+    assert present["reviews_df"].iloc[0]["sentiment_label"] == "positive"
+    assert present["reviews_df"].iloc[0]["title"] == "Book (Vol. 1) [Sale]"
+
+
+def test_apptest_insights_tab_renders_four_tabs_without_warnings_or_stale_caption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clean_db = tmp_path / "single_currency_reviews.db"
+    with contextlib.closing(get_connection(clean_db)) as conn:
+        init_db(conn)
+        save_products_batch(
+            conn,
+            [
+                {
+                    "url": "https://books.toscrape.com/catalogue/solo_1/index.html",
+                    "title": "Solo Book",
+                    "category": "Travel",
+                    "availability": "In stock",
+                    "country": "GB",
+                    "price": 22.00,
+                    "currency": "GBP",
+                    "rating": 4,
+                }
+            ],
+            target_country="GB",
+            captured_at="2026-01-10T10:00:00Z",
+        )
+        save_products_batch(
+            conn,
+            [
+                {
+                    "url": "https://books.toscrape.com/catalogue/solo_1/index.html",
+                    "title": "Solo Book",
+                    "category": "Travel",
+                    "availability": "In stock",
+                    "country": "GB",
+                    "price": 19.00,
+                    "currency": "GBP",
+                    "rating": 5,
+                }
+            ],
+            target_country="GB",
+            captured_at="2026-01-12T10:00:00Z",
+        )
+        product_id = int(conn.execute("SELECT id FROM products").fetchone()["id"])
+        save_reviews(
+            conn,
+            product_id,
+            score_reviews(
+                [
+                    {
+                        "reviewer": "Demo User",
+                        "rating": 5,
+                        "text": "Amazing read and great value.",
+                        "reviewed_at": "2026-01-12T11:00:00Z",
+                    }
+                ]
+            ),
+        )
+
+    monkeypatch.setenv("DB_PATH", str(clean_db))
+    monkeypatch.setenv("LOG_PATH", "none")
+
+    at = AppTest.from_file(str(DASHBOARD_PATH))
+    at.run(timeout=20)
+
+    assert not at.exception
+    assert not at.warning
+    assert [tab.label for tab in at.tabs] == [
+        "Overview & Comparison",
+        "Price History",
+        "Scrape Runs",
+        "Insights & Reviews",
+    ]
+    all_captions = " ".join(c.value for c in at.caption)
+    assert "planned for Phase 9" not in all_captions
+    assert "lexicon-v1" in all_captions
+    metric_values = {m.label: m.value for m in at.metric}
+    assert metric_values["Reviews"] == "1"
+    assert metric_values["Positive"] == "1"

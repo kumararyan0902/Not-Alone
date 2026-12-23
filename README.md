@@ -40,6 +40,7 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   └── parser.py
 ├── tests/
 │   ├── fixtures/
+│   │   └── reviews_sample.json
 │   ├── test_books.py
 │   ├── test_cleaner.py
 │   ├── test_config.py
@@ -49,7 +50,8 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   ├── test_fetcher.py
 │   ├── test_parser.py
 │   ├── test_pipeline.py
-│   └── test_proxy_manager.py
+│   ├── test_proxy_manager.py
+│   └── test_sentiment.py
 ├── .env.example
 ├── .gitignore
 ├── config.py
@@ -111,8 +113,8 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 The flat top-level package layout intentionally keeps active vertical-slice modules alongside planned stubs until later phases replace or integrate them:
 
-- Active slices: `config.py` (uses pinned `python-dotenv` via `dotenv_values`), `pipeline.py` (orchestrates Phases 2–6), `app/dashboard.py` (Phase 8 Streamlit UI using pinned `pandas==3.1.2` and `streamlit==1.68.0`), `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
-- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing) and `analysis/sentiment.py` (Phase 9). Only `lxml` remains unpinned in `requirements.txt` until `parser/parser.py` is implemented.
+- Active slices: `config.py` (uses pinned `python-dotenv` via `dotenv_values`), `pipeline.py` (orchestrates Phases 2–6), `app/dashboard.py` (Phase 8 Streamlit UI using pinned `pandas==3.1.2` and `streamlit==1.68.0`, extended in Phase 9 with the `Insights & Reviews` tab), `analysis/sentiment.py` (Phase 9 stdlib-only `lexicon-v1` sentiment analyzer and change summary CLI; lazy `db.database` import only inside `summarize`), `fetcher/fetch_page.py`, `fetcher/fetcher.py`, `fetcher/proxy_manager.py` (stdlib only; lazy optional reuse of `fetcher.fetcher.fetch_page` inside `verify_proxy_ip()` / `check-ip`), `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
+- Planned stubs: `parser/parser.py` (specifies `"lxml"` for future full-site parsing). Only `lxml` remains unpinned in `requirements.txt` until `parser/parser.py` is implemented.
 
 ## Roadmap
 
@@ -125,7 +127,7 @@ The flat top-level package layout intentionally keeps active vertical-slice modu
 - [x] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
 - [x] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
 - [x] **Phase 8:** Streamlit dashboard (`app/dashboard.py`)
-- [ ] **Phase 9:** Review sentiment & AI summary (`analysis/sentiment.py`)
+- [x] **Phase 9:** Review sentiment & AI summary (`analysis/sentiment.py`)
 - [ ] **Phase 10:** Resume polish & deployment
 
 ## Phase 1
@@ -498,6 +500,7 @@ Visualize stored SQLite price snapshots, cross-country comparisons, price change
   - *Overview & Comparison:* latest snapshot per `(product, country)`, currency-separated cross-country pivot table (unlocked when ≥2 countries exist), and latest-vs-previous price changes.
   - *Price History:* deduplicated product selector, trend line chart with mixed-currency warning, filtered snapshots table, and UTF-8 CSV download.
   - *Scrape Runs:* last 20 `scrape_runs` rows plus the latest redacted scrape summary expander.
+  - *Insights & Reviews (added in Phase 9):* selectable-window weekly change summary (`Last 7 days`, `Last 30 days`, `All time`), DB review sentiment KPIs/chart/table (gracefully handles missing `reviews` table), and an interactive local `lexicon-v1` text scorer.
 - **Redacted config panel:** Displays `settings.to_safe_dict()` in the sidebar and scrubs embedded `scheme://user:pass@` credentials from all error surfaces.
 
 ### Caching Strategy
@@ -509,6 +512,72 @@ Visualize stored SQLite price snapshots, cross-country comparisons, price change
 
 - Local SQLite (`data/not_alone.db`) works cleanly for local development and demos. For hosted deployments such as Streamlit Community Cloud, Phase 10 can ship a small seeded demo database or connect a hosted Postgres instance.
 - If publishing a public instance, restrict scraping controls to curated permitted targets (or read-only demo mode) rather than exposing arbitrary open URL scraping.
+
+## Phase 9
+
+Analyze customer review sentiment locally, generate currency-safe weekly change summaries, evaluate predictions against a synthetic labeled fixture, and surface insights inside the dashboard using `analysis/sentiment.py` (Python standard library only, with a lazy `db.database` import solely inside the CLI `summarize` subcommand).
+
+### Model Choice (`lexicon-v1`)
+
+`lexicon-v1` is intentionally implemented as a zero-dependency, deterministic, offline rule-based baseline rather than pulling in `transformers`, `torch`, `nltk`, `vaderSentiment`, or hosted LLM SDKs. That keeps `requirements.txt` lean, avoids Python `3.14` C-extension build issues and multi-hundred-MB model downloads, requires zero API keys, and gives explainable token-level hits before any future optional pretrained model or LLM API is wired in via `llm_fn`.
+
+### Scoring Rules
+
+- **Preprocessing:** Returns neutral `0.0` safely on non-strings and blank text; normalizes curly apostrophes (`’`, `‘`) and non-breaking spaces (`\xa0`), collapses whitespace, and lowercases tokens with `[a-z]+(?:'[a-z]+)?(?:-[a-z]+)?`.
+- **Lexicons:** Curated general e-commerce and book review dictionaries (`POSITIVE_LEXICON` with 65 terms, `NEGATIVE_LEXICON` with 68 terms; float weights in `(0, 3]`).
+- **Context modifiers:**
+  - *Negation:* Checks up to 3 preceding tokens (stopping at a contrast word) for `NEGATIONS` and applies `-0.75` (so `"not bad"` becomes mildly positive and `"not worth"` flips negative).
+  - *Intensifiers / diminishers:* Checks up to 2 preceding tokens (stopping at a contrast word) for `INTENSIFIERS` (`1.2`–`1.45`) or `DIMINISHERS` (`0.55`–`0.75`).
+  - *Contrast clauses:* When a token in `CONTRAST_TOKENS` (`but`, `however`, `although`, `though`, `yet`, `except`, `unfortunately`) is followed by additional tokens, weights tokens before the last contrast token by `0.85` and tokens after it by `1.25`.
+  - *Exclamation boost:* Multiplies scored contributions by `1.0 + min(exclam_count, 3) * 0.05`.
+- **Normalization & thresholds:** Applies a VADER-style bounded squash `raw_sum / sqrt(raw_sum^2 + 2.5)` rounded to 4 decimals (`score` strictly in `(-1, 1)`), with `confidence = min(1.0, abs(score))` (`0.0` when zero tokens match). Labels map at `>= +0.05` (`"positive"`), `<= -0.05` (`"negative"`), and strictly between (`"neutral"`).
+
+### Synthetic Fixture Evaluation
+
+Because `books.toscrape.com` does not include customer text reviews, Phase 9 ships an explicitly synthetic 18-item fixture at `tests/fixtures/reviews_sample.json` (6 `positive`, 6 `negative`, 6 `neutral`). Running `python -m analysis.sentiment evaluate --input tests/fixtures/reviews_sample.json` produced:
+
+| Class | Precision | Recall | F1 | Support |
+| --- | --- | --- | --- | --- |
+| `positive` | `0.8571` | `1.0000` | `0.9231` | 6 |
+| `neutral` | `1.0000` | `0.8333` | `0.9091` | 6 |
+| `negative` | `1.0000` | `1.0000` | `1.0000` | 6 |
+
+- **Overall accuracy:** `94.4%` (`17/18`, `0.9444`)
+- **Misclassified (1):** `"Good illustrations, but the font is a bit small — overall an average trade-off."` (expected `neutral`, predicted `positive`, score `0.6013`) because `"good"` is positively weighted while `"small"`, `"average"`, and `"trade-off"` are not in `NEGATIVE_LEXICON`.
+- **Limitations:** A small 18-item synthetic fixture is strictly a regression and sanity check, **not** a measure of real-world accuracy. Lexicon baselines miss sarcasm, domain-specific phrasing, and subtle balanced trade-offs.
+
+### Change Summary Engine (`generate_change_summary`)
+
+- Filters `price_changes` to the requested lookback window (`window_days=7` by default, or `None` for all history), separates mismatched-currency pairs so values across currencies are never subtracted, computes per-currency stats (`currency_breakdown`), and highlights up to 3 `top_drops` and 3 `top_increases`.
+- Includes review sentiment totals when `sentiment_summary` has `total > 0`.
+- Defaults to deterministic Markdown output (`mode="template"`). An optional `llm_fn(prompt) -> str` hook enables custom LLM summarization (`mode="llm"`), falling back cleanly to the template (`mode="template-fallback"`) with URL credentials scrubbed from any `warning` text if the hook raises or returns blank output.
+
+### Dashboard Tab
+
+`app/dashboard.py` adds a 4th `"Insights & Reviews"` tab exposing the summary window selector, DB review sentiment KPIs/bar chart/table (or an explanatory notice when no reviews are stored yet), and an interactive local text-scoring box.
+
+### Run (PowerShell)
+
+```powershell
+# Score a single text snippet
+.\.venv\Scripts\python.exe -m analysis.sentiment score-text "Good cover art, but the binding broke"
+
+# Score a JSON list of reviews from a file (or stdin)
+.\.venv\Scripts\python.exe -m analysis.sentiment score-reviews --input tests/fixtures/reviews_sample.json
+
+# Evaluate lexicon-v1 against the synthetic labeled fixture
+.\.venv\Scripts\python.exe -m analysis.sentiment evaluate --input tests/fixtures/reviews_sample.json
+
+# Summarize price changes and stored reviews from an existing SQLite DB
+.\.venv\Scripts\python.exe -m analysis.sentiment summarize --all-time --format text
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Subcommand (`score-text`, `score-reviews`, `evaluate`, `summarize`) succeeded. |
+| `1` | Missing DB or schema, invalid `--days`, unreadable input, invalid/non-list JSON, or SQLite/validation error (error written to `stderr`, empty `stdout`). |
 
 ## Ethics
 

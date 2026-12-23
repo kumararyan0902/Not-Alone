@@ -19,6 +19,11 @@ if str(_REPO_ROOT) not in sys.path:
 import pandas as pd
 import streamlit as st
 
+from analysis.sentiment import (
+    analyze_sentiment,
+    generate_change_summary,
+    summarize_sentiments,
+)
 from config import Settings, load_settings
 from db.database import get_connection, get_price_changes, get_price_history
 from parser.books import DEFAULT_URL as DEFAULT_BOOK_URL
@@ -76,6 +81,18 @@ LATEST_COLUMNS: list[str] = [
     "captured_at",
     "source_url",
 ]
+REVIEWS_COLUMNS: list[str] = [
+    "id",
+    "product_id",
+    "source_url",
+    "title",
+    "reviewer",
+    "rating",
+    "text",
+    "reviewed_at",
+    "sentiment_label",
+    "sentiment_score",
+]
 
 _REQUIRED_TABLES = frozenset({"products", "price_snapshots", "scrape_runs"})
 _URL_CREDS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/@\s]+)@")
@@ -101,6 +118,7 @@ def _empty_dashboard_data(
         "history_df": pd.DataFrame(columns=HISTORY_COLUMNS),
         "changes_df": pd.DataFrame(columns=CHANGES_COLUMNS),
         "runs_df": pd.DataFrame(columns=RUNS_COLUMNS),
+        "reviews_df": pd.DataFrame(columns=REVIEWS_COLUMNS),
         "error": error,
     }
 
@@ -186,6 +204,29 @@ def load_dashboard_data(db_path: str | Path) -> dict[str, Any]:
                 LIMIT 20
                 """
             ).fetchall()
+            reviews_rows = (
+                conn.execute(
+                    """
+                    SELECT
+                        r.id,
+                        r.product_id,
+                        p.source_url,
+                        p.title,
+                        r.reviewer,
+                        r.rating,
+                        r.text,
+                        r.reviewed_at,
+                        r.sentiment_label,
+                        r.sentiment_score
+                    FROM reviews r
+                    JOIN products p ON p.id = r.product_id
+                    ORDER BY r.id DESC
+                    LIMIT 200
+                    """
+                ).fetchall()
+                if "reviews" in tables
+                else []
+            )
     except (sqlite3.Error, OSError) as exc:
         safe_msg = _redact_text(str(exc)) or exc.__class__.__name__
         return _empty_dashboard_data(exists=True, has_schema=False, error=safe_msg)
@@ -205,12 +246,18 @@ def load_dashboard_data(db_path: str | Path) -> dict[str, Any]:
         if runs_rows
         else pd.DataFrame(columns=RUNS_COLUMNS)
     )
+    reviews_df = (
+        pd.DataFrame([dict(row) for row in reviews_rows], columns=REVIEWS_COLUMNS)
+        if reviews_rows
+        else pd.DataFrame(columns=REVIEWS_COLUMNS)
+    )
     return {
         "exists": True,
         "has_schema": True,
         "history_df": history_df,
         "changes_df": changes_df,
         "runs_df": runs_df,
+        "reviews_df": reviews_df,
         "error": None,
     }
 
@@ -749,6 +796,7 @@ def main() -> None:
     history_df: pd.DataFrame = data["history_df"]
     changes_df: pd.DataFrame = data["changes_df"]
     runs_df: pd.DataFrame = data["runs_df"]
+    reviews_df: pd.DataFrame = data["reviews_df"]
 
     if data["error"]:
         db_status_slot.caption("Database status: read error")
@@ -865,8 +913,8 @@ def main() -> None:
         col3.metric("Countries", kpis["countries"])
         col4.metric("Price Changes", kpis["price_changes"])
 
-        overview_tab, history_tab, runs_tab = st.tabs(
-            ["Overview & Comparison", "Price History", "Scrape Runs"]
+        overview_tab, history_tab, runs_tab, insights_tab = st.tabs(
+            ["Overview & Comparison", "Price History", "Scrape Runs", "Insights & Reviews"]
         )
 
         with overview_tab:
@@ -951,10 +999,87 @@ def main() -> None:
                 with st.expander("Last scrape result", expanded=True):
                     st.json(last_summary)
 
+        with insights_tab:
+            st.subheader("What Changed Summary")
+            window_map: dict[str, int | None] = {
+                "Last 7 days": 7,
+                "Last 30 days": 30,
+                "All time": None,
+            }
+            window_label = st.selectbox(
+                "Summary window",
+                options=list(window_map.keys()),
+                index=0,
+            )
+            change_records = [
+                {k: (None if pd.isna(v) else v) for k, v in row.items()}
+                for row in filtered_changes.to_dict(orient="records")
+            ]
+            review_records = [
+                {k: (None if pd.isna(v) else v) for k, v in row.items()}
+                for row in reviews_df.to_dict(orient="records")
+            ]
+            sentiment_summary = (
+                summarize_sentiments(review_records) if review_records else None
+            )
+            summary_payload = generate_change_summary(
+                change_records,
+                sentiment_summary=sentiment_summary,
+                window_days=window_map[window_label],
+            )
+            st.markdown(summary_payload["summary_text"])
+
+            st.subheader("Review Sentiment")
+            if sentiment_summary is not None:
+                rcol1, rcol2, rcol3, rcol4 = st.columns(4)
+                rcol1.metric("Reviews", sentiment_summary["total"])
+                rcol2.metric("Positive", sentiment_summary["positive"])
+                rcol3.metric("Neutral", sentiment_summary["neutral"])
+                rcol4.metric("Negative", sentiment_summary["negative"])
+
+                counts_df = pd.DataFrame(
+                    {
+                        "count": [
+                            sentiment_summary["positive"],
+                            sentiment_summary["neutral"],
+                            sentiment_summary["negative"],
+                        ]
+                    },
+                    index=["positive", "neutral", "negative"],
+                )
+                st.bar_chart(counts_df, width="stretch")
+                st.dataframe(reviews_df, width="stretch", hide_index=True)
+            else:
+                st.info(
+                    "No customer text reviews are stored yet. books.toscrape.com does not "
+                    "include customer text reviews; synthetic or future reviews stored in "
+                    "the `reviews` table appear here automatically."
+                )
+
+            st.subheader("Try the Sentiment Analyzer")
+            sample_text = st.text_area(
+                "Enter review text to score locally",
+                value="",
+                placeholder="e.g. Good cover art, but the pages are torn and binding broke.",
+            )
+            if sample_text.strip():
+                scored_live = analyze_sentiment(sample_text)
+                scol1, scol2, scol3 = st.columns(3)
+                scol1.metric("Label", scored_live["label"])
+                scol2.metric("Score", f"{scored_live['score']:+.4f}")
+                scol3.metric("Confidence", f"{scored_live['confidence']:.4f}")
+                pos_hits = ", ".join(scored_live["positive_hits"]) or "none"
+                neg_hits = ", ".join(scored_live["negative_hits"]) or "none"
+                st.caption(
+                    f"Model: `{scored_live['model']}` | "
+                    f"Positive hits: {pos_hits} | Negative hits: {neg_hits}"
+                )
+
     st.divider()
     st.caption(
-        "Review sentiment and AI change summaries are planned for Phase 9 "
-        "(analysis/sentiment.py remains a stub)."
+        "Sentiment uses local rule-based lexicon-v1 (offline, zero API keys); change "
+        "summaries use deterministic templates with an optional llm_fn hook. "
+        "books.toscrape.com has no text reviews, so review sentiment demos use synthetic fixtures."
     )
 
 
