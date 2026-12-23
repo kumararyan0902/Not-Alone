@@ -36,8 +36,11 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   └── .gitkeep
 ├── parser/
 │   ├── __init__.py
+│   ├── books.py
 │   └── parser.py
 ├── tests/
+│   ├── fixtures/
+│   ├── test_books.py
 │   ├── test_cleaner.py
 │   ├── test_fetch_page.py
 │   └── test_parser.py
@@ -159,6 +162,42 @@ python -m pytest -m live -v
 | `0` | Status `200 OK` received. |
 | `1` | Another HTTP status code was received (all request and response details are still printed). |
 | `2` | Request failed before receiving a response (timeout, connection error, or invalid URL / other `RequestException`). |
+
+## Phase 2
+
+Parse book listings from a `books.toscrape.com` category page into a list of dictionaries and print them as JSON using `parser/books.py`.
+
+### Run
+
+```bash
+# Parse the default Travel category page
+python -m parser.books
+
+# Parse a missing page (expects exit code 1)
+python -m parser.books https://books.toscrape.com/does-not-exist
+
+# Pass an invalid URL (expects exit code 2)
+python -m parser.books not-a-url
+```
+
+### Test
+
+```bash
+# Run offline unit tests
+python -m pytest -m "not live" -v
+
+# Run live network tests
+python -m pytest -m live -v
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Status `200 OK` received and at least one book parsed (JSON printed to stdout, book count to stderr). |
+| `1` | Non-200 HTTP status received (error printed to stderr). |
+| `2` | Request failed before receiving a response (timeout, connection error, or invalid URL / other `RequestException`, error printed to stderr). |
+| `3` | Status `200 OK` received, but no books were found on the page (error and count printed to stderr). |
 
 ## Ethics
 
