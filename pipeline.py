@@ -264,6 +264,7 @@ def run_pipeline(
     else:
         pool_entries = []
 
+    proxy_configured = bool(raw_pool.strip() or cfg.proxy_url.strip())
     resolved_db_path = str(db_path) if db_path is not None else cfg.db_path
     unique_countries = {job["country"] for job in jobs}
     run_country = next(iter(unique_countries)) if len(unique_countries) == 1 else None
@@ -275,15 +276,24 @@ def run_pipeline(
                 job_country,
                 allow_global_fallback=not strict_country,
             )
-            if selected is None and strict_country:
+            if selected is None:
                 raise RuntimeError(f"No proxy available for country {job_country}")
             return selected
-        if cfg.proxy_url:
-            return build_proxy_dict(
+        if cfg.proxy_url.strip():
+            selected = build_proxy_dict(
                 cfg.proxy_url,
                 cfg.proxy_user,
                 cfg.proxy_pass,
                 target_country=job_country,
+            )
+            if selected is None:
+                raise RuntimeError(
+                    f"Proxy URL is configured but no proxy was selected for country {job_country}"
+                )
+            return selected
+        if proxy_configured:
+            raise RuntimeError(
+                f"Proxy pool is configured but no proxy is available for country {job_country}"
             )
         return None
 

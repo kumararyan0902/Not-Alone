@@ -327,6 +327,68 @@ class TestRunPipelineOffline:
         finally:
             conn.close()
 
+    def test_configured_proxy_never_falls_back_to_direct(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        called = False
+
+        def fail_if_called(*args: Any, **kwargs: Any) -> str:
+            nonlocal called
+            called = True
+            raise AssertionError("fetch_fn must not be called without a selected proxy")
+
+        # Non-matching country in pool with strict_country=False must still fail.
+        cfg_pool = config.Settings(
+            db_path=str(tmp_path / "no_fallback_pool.db"),
+            proxy_pool="US=http://u:p@us1.example:8080",
+            target_country="JP",
+            log_path="",
+        )
+        res_pool = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_pool,
+            strict_country=False,
+            fetch_fn=fail_if_called,
+        )
+        assert not called
+        assert res_pool["status"] == "failed"
+        assert "No proxy available for country JP" in res_pool["jobs"][0]["error"]
+
+        # Comment-only proxy pool must fail instead of going direct.
+        cfg_comments = config.Settings(
+            db_path=str(tmp_path / "no_fallback_comments.db"),
+            proxy_pool="# disabled pool",
+            target_country="GB",
+            log_path="",
+        )
+        res_comments = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_comments,
+            fetch_fn=fail_if_called,
+        )
+        assert not called
+        assert res_comments["status"] == "failed"
+        assert "Proxy pool is configured" in res_comments["jobs"][0]["error"]
+
+        # Configured PROXY_URL yielding None must fail instead of going direct.
+        monkeypatch.setattr(pipeline, "build_proxy_dict", lambda *a, **kw: None)
+        cfg_url = config.Settings(
+            db_path=str(tmp_path / "no_fallback_url.db"),
+            proxy_url="http://proxy.example:8080",
+            target_country="GB",
+            log_path="",
+        )
+        res_url = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_url,
+            fetch_fn=fail_if_called,
+        )
+        assert not called
+        assert res_url["status"] == "failed"
+        assert "Proxy URL is configured" in res_url["jobs"][0]["error"]
+
     def test_zero_parsed_or_saved_records_fails_job(self, tmp_path: Path) -> None:
         db_parsed = tmp_path / "zero_parsed.db"
         cfg_parsed = config.Settings(db_path=str(db_parsed), target_country="GB", log_path="")
