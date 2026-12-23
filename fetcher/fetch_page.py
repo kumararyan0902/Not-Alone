@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+from collections.abc import Mapping
 import re
 import sys
 
@@ -22,6 +24,40 @@ STATUS_LABELS = {
 
 # Matches a charset parameter with a non-empty value, such as "; charset=ISO-8859-1".
 _CHARSET_PATTERN = re.compile(r";\s*charset\s*=\s*[^\s;]+", re.IGNORECASE)
+_META_CHARSET_PATTERN = re.compile(
+    r"""<meta\s+[^>]*charset\s*=\s*["']?([^\s"';>/]+)""",
+    re.IGNORECASE,
+)
+_META_HTTP_EQUIV_PATTERN = re.compile(
+    r"""<meta\s+[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([^\s"';>/]+)""",
+    re.IGNORECASE,
+)
+_SENSITIVE_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+
+
+def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of headers with sensitive header values masked."""
+    return {
+        name: "[REDACTED]" if name.lower() in _SENSITIVE_HEADERS else value
+        for name, value in headers.items()
+    }
+
+
+def _detect_meta_charset(response: requests.Response) -> str | None:
+    """Return a valid charset declared in the first 4 KiB of HTML, or None."""
+    raw_bytes = getattr(response, "content", None)
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        return None
+    head = raw_bytes[:4096].decode("ascii", errors="ignore")
+    match = _META_CHARSET_PATTERN.search(head) or _META_HTTP_EQUIV_PATTERN.search(head)
+    if not match:
+        return None
+    candidate = match.group(1)
+    try:
+        codecs.lookup(candidate)
+    except LookupError:
+        return None
+    return candidate
 
 
 def describe_status(code: int) -> str:
@@ -35,10 +71,10 @@ def fetch(url: str) -> requests.Response:
     response = requests.get(url, headers=headers, timeout=TIMEOUT_SECONDS)
 
     # requests falls back to ISO-8859-1 for text/* responses with no declared charset.
-    # Defaulting to UTF-8 prevents garbled characters such as "Â£" instead of "£".
+    # Honour HTML <meta charset> when present, otherwise default to UTF-8 to avoid "Â£".
     content_type = response.headers.get("Content-Type", "")
     if not _CHARSET_PATTERN.search(content_type):
-        response.encoding = "utf-8"
+        response.encoding = _detect_meta_charset(response) or "utf-8"
 
     return response
 
@@ -80,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Method: {response.request.method}")
     print(f"URL: {response.request.url}")
     print("Headers:")
-    for name, value in response.request.headers.items():
+    for name, value in _redact_headers(response.request.headers).items():
         print(f"  {name}: {value}")
 
     status_label = describe_status(response.status_code)
@@ -90,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Final URL: {response.url}")
     print(f"Status: {response.status_code} {status_label}")
     print("Headers:")
-    for name, value in response.headers.items():
+    for name, value in _redact_headers(response.headers).items():
         print(f"  {name}: {value}")
     print(f"Encoding used: {response.encoding}")
     print(f"Body length: {len(body)} characters ({len(response.content)} bytes)")

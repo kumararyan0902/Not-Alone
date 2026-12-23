@@ -88,6 +88,39 @@ def test_parse_books_missing_and_unknown_rating_give_none() -> None:
     assert books[1]["rating"] is None
 
 
+def test_parse_books_duplicate_valid_ratings_give_none() -> None:
+    html = """
+    <article class="product_pod">
+      <p class="star-rating Two Four"></p>
+      <h3><a href="book_1/index.html" title="Dual Rating Book">Dual...</a></h3>
+      <p class="price_color">£10.00</p>
+    </article>
+    """
+    books = parse_books(html, "https://example.com/books/index.html")
+
+    assert books[0]["rating"] is None
+
+
+def test_parse_books_whitespace_title_and_price_give_none() -> None:
+    html = """
+    <article class="product_pod">
+      <p class="star-rating Three"></p>
+      <h3><a href="book_2/index.html" title="   ">Fallback text</a></h3>
+      <p class="price_color">   </p>
+    </article>
+    """
+    books = parse_books(html, "https://example.com/books/index.html")
+
+    assert books == [
+        {
+            "title": None,
+            "price": None,
+            "rating": "Three",
+            "url": "https://example.com/books/book_2/index.html",
+        }
+    ]
+
+
 def test_parse_books_missing_title_attribute_and_missing_link() -> None:
     html = load_fixture("books_link_cases.html")
     base_url = "https://example.com/books/index.html"
@@ -202,8 +235,14 @@ def test_main_returns_3_on_200_with_no_books(
 
 
 def test_main_returns_2_on_invalid_url(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    def raise_invalid_url(url: str) -> requests.Response:
+        raise requests.exceptions.MissingSchema("Invalid URL")
+
+    monkeypatch.setattr("parser.books.fetch", raise_invalid_url)
+
     exit_code = main(["not-a-url"])
     captured = capsys.readouterr()
 

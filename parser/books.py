@@ -18,11 +18,13 @@ VALID_RATINGS = {"One", "Two", "Three", "Four", "Five"}
 
 
 def _extract_title(link: Any) -> str | None:
-    """Return the link's title attribute, or None when missing or empty."""
+    """Return the link's stripped title attribute, or None when missing or blank."""
     if link is None:
         return None
     title = link.get("title")
-    return title if isinstance(title, str) and title else None
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    return None
 
 
 def _extract_url(link: Any, base_url: str) -> str | None:
