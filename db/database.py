@@ -20,7 +20,7 @@ def get_connection(db_path: str) -> sqlite3.Connection:
     raise NotImplementedError("TODO: Implement get_connection")
 
 
-def init_db(conn: sqlite3.Connection, schema_path: str = "src/db/schema.sql") -> None:
+def init_db(conn: sqlite3.Connection, schema_path: str = "db/schema.sql") -> None:
     """Initialize database tables by executing the SQL schema file.
 
     Args:

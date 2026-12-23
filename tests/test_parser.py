@@ -1,4 +1,4 @@
-"""Unit test stubs for src.parser.parser."""
+"""Unit test stubs for parser.parser."""
 
 from __future__ import annotations
 

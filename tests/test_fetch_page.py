@@ -42,6 +42,7 @@ def make_response(
     [
         (200, "OK"),
         (403, "Forbidden"),
+        (404, "Not Found"),
         (429, "Too Many Requests"),
         (503, "Service Unavailable"),
         (418, "Unexpected status"),

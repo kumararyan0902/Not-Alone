@@ -12,38 +12,40 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 ```text
 .
+├── analysis/
+│   ├── __init__.py
+│   └── sentiment.py
 ├── app/
+│   ├── __init__.py
 │   └── dashboard.py
+├── cleaner/
+│   ├── __init__.py
+│   └── cleaner.py
 ├── data/
 │   └── .gitkeep
+├── db/
+│   ├── __init__.py
+│   ├── database.py
+│   └── schema.sql
+├── fetcher/
+│   ├── __init__.py
+│   ├── fetch_page.py
+│   ├── fetcher.py
+│   └── proxy_manager.py
 ├── logs/
 │   └── .gitkeep
-├── src/
+├── parser/
 │   ├── __init__.py
-│   ├── analysis/
-│   │   ├── __init__.py
-│   │   └── sentiment.py
-│   ├── cleaner/
-│   │   ├── __init__.py
-│   │   └── cleaner.py
-│   ├── db/
-│   │   ├── __init__.py
-│   │   ├── database.py
-│   │   └── schema.sql
-│   ├── fetcher/
-│   │   ├── __init__.py
-│   │   ├── fetcher.py
-│   │   └── proxy_manager.py
-│   ├── parser/
-│   │   ├── __init__.py
-│   │   └── parser.py
-│   └── pipeline.py
+│   └── parser.py
 ├── tests/
 │   ├── test_cleaner.py
+│   ├── test_fetch_page.py
 │   └── test_parser.py
 ├── .env.example
 ├── .gitignore
 ├── config.py
+├── pipeline.py
+├── pytest.ini
 ├── README.md
 └── requirements.txt
 ```
@@ -94,14 +96,14 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 - [x] **Phase 0:** Project scaffolding, virtual environment, `.gitignore`, and documentation
 - [ ] **Phase 1:** Configuration loading (`config.py`) and logging setup
-- [ ] **Phase 2:** Geo-aware proxy management (`src/fetcher/proxy_manager.py`)
-- [ ] **Phase 3:** Polite HTTP fetching with retries, headers, and rate limiting (`src/fetcher/fetcher.py`)
-- [ ] **Phase 4:** HTML parsing for product details, prices, and reviews (`src/parser/parser.py`)
-- [ ] **Phase 5:** Data cleaning and normalization (`src/cleaner/cleaner.py`)
-- [ ] **Phase 6:** SQLite schema design and persistence layer (`src/db/schema.sql`, `src/db/database.py`)
+- [ ] **Phase 2:** Geo-aware proxy management (`fetcher/proxy_manager.py`)
+- [ ] **Phase 3:** Polite HTTP fetching with retries, headers, and rate limiting (`fetcher/fetcher.py`)
+- [ ] **Phase 4:** HTML parsing for product details, prices, and reviews (`parser/parser.py`)
+- [ ] **Phase 5:** Data cleaning and normalization (`cleaner/cleaner.py`)
+- [ ] **Phase 6:** SQLite schema design and persistence layer (`db/schema.sql`, `db/database.py`)
 - [ ] **Phase 7:** Unit tests for parser and cleaner (`tests/test_parser.py`, `tests/test_cleaner.py`)
-- [ ] **Phase 8:** Review sentiment analysis (`src/analysis/sentiment.py`)
-- [ ] **Phase 9:** End-to-end pipeline orchestration (`src/pipeline.py`)
+- [ ] **Phase 8:** Review sentiment analysis (`analysis/sentiment.py`)
+- [ ] **Phase 9:** End-to-end pipeline orchestration (`pipeline.py`)
 - [ ] **Phase 10:** Interactive Streamlit dashboard (`app/dashboard.py`)
 
 ## Phase 1

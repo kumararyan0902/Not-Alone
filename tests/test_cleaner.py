@@ -1,4 +1,4 @@
-"""Unit test stubs for src.cleaner.cleaner."""
+"""Unit test stubs for cleaner.cleaner."""
 
 from __future__ import annotations
 

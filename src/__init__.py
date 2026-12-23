@@ -1,1 +1,0 @@
-"""Not-Alone core package."""

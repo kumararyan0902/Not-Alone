@@ -15,6 +15,7 @@ USER_AGENT = "NotAlone/0.1 (student portfolio project)"
 STATUS_LABELS = {
     200: "OK",
     403: "Forbidden",
+    404: "Not Found",
     429: "Too Many Requests",
     503: "Service Unavailable",
 }
