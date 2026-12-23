@@ -389,6 +389,46 @@ class TestRunPipelineOffline:
         assert res_url["status"] == "failed"
         assert "Proxy URL is configured" in res_url["jobs"][0]["error"]
 
+    def test_records_route_direct_and_proxy_on_snapshots(self, tmp_path: Path) -> None:
+        db_file = tmp_path / "route.db"
+        cfg_direct = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+        direct_summary = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_direct,
+            captured_at="2026-01-01T10:00:00Z",
+            fetch_fn=lambda url, **kw: _make_books_html("£12.00"),
+        )
+        assert direct_summary["jobs"][0]["route"] == "direct"
+
+        cfg_proxy = config.Settings(
+            db_path=str(db_file),
+            proxy_url="http://u:p@proxy.example:8080",
+            target_country="US",
+            log_path="",
+        )
+        proxy_summary = pipeline.run_pipeline(
+            [BASE_CAT_URL],
+            settings=cfg_proxy,
+            captured_at="2026-01-02T10:00:00Z",
+            fetch_fn=lambda url, **kw: _make_books_html("£12.00"),
+        )
+        assert proxy_summary["jobs"][0]["route"] == "proxy"
+
+        conn = db.get_connection(db_file)
+        try:
+            routes = [
+                (row["run_id"], row["country"], row["route"])
+                for row in db.get_price_history(conn)
+            ]
+            assert routes == [
+                (direct_summary["run_id"], "GB", "direct"),
+                (direct_summary["run_id"], "GB", "direct"),
+                (proxy_summary["run_id"], "US", "proxy"),
+                (proxy_summary["run_id"], "US", "proxy"),
+            ]
+        finally:
+            conn.close()
+
     def test_zero_parsed_or_saved_records_fails_job(self, tmp_path: Path) -> None:
         db_parsed = tmp_path / "zero_parsed.db"
         cfg_parsed = config.Settings(db_path=str(db_parsed), target_country="GB", log_path="")

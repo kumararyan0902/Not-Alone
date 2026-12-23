@@ -45,6 +45,7 @@ HISTORY_COLUMNS: list[str] = [
     "category",
     "availability",
     "country",
+    "route",
     "price",
     "currency",
     "rating",
@@ -74,6 +75,8 @@ RUNS_COLUMNS: list[str] = [
 LATEST_COLUMNS: list[str] = [
     "title",
     "country",
+    "route",
+    "country_label",
     "price",
     "currency",
     "rating",
@@ -147,6 +150,24 @@ def _normalize_country_value(value: Any) -> str:
     return str(value).strip().upper()
 
 
+def _normalize_route_value(value: Any) -> str:
+    """Normalize a snapshot route value to stripped lowercase, or ``''`` if absent."""
+    if value is None or pd.isna(value):
+        return ""
+    return str(value).strip().lower()
+
+
+def format_country_label(country: Any, route: Any) -> str:
+    """Describe whether a row's country is proxy-routed or only a requested label."""
+    norm_country = _normalize_country_value(country)
+    norm_route = _normalize_route_value(route)
+    if norm_route == "direct":
+        return f"{norm_country} (requested label)" if norm_country else "requested label (direct)"
+    if norm_route == "proxy":
+        return f"{norm_country} (proxy)" if norm_country else "proxy"
+    return f"{norm_country} (route unknown)" if norm_country else ""
+
+
 def get_db_file_signature(db_path: str | Path) -> tuple[bool, int, int]:
     """Return ``(exists, mtime_ns, size_bytes)`` for cache invalidation.
 
@@ -194,7 +215,34 @@ def load_dashboard_data(db_path: str | Path) -> dict[str, Any]:
             if not _REQUIRED_TABLES.issubset(tables):
                 return _empty_dashboard_data(exists=True, has_schema=False)
 
-            history_rows = get_price_history(conn)
+            snapshot_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(price_snapshots)").fetchall()
+            }
+            if "route" in snapshot_cols:
+                history_rows = get_price_history(conn)
+            else:
+                history_rows = conn.execute(
+                    """
+                    SELECT
+                        ps.id AS snapshot_id,
+                        ps.product_id,
+                        ps.run_id,
+                        p.source_url,
+                        p.title,
+                        p.category,
+                        p.availability,
+                        ps.country,
+                        NULL AS route,
+                        ps.price,
+                        ps.currency,
+                        ps.rating,
+                        ps.captured_at
+                    FROM price_snapshots ps
+                    JOIN products p ON p.id = ps.product_id
+                    ORDER BY ps.captured_at ASC, ps.id ASC
+                    """
+                ).fetchall()
             changes_rows = get_price_changes(conn)
             runs_rows = conn.execute(
                 """
@@ -387,6 +435,8 @@ def build_latest_comparison_df(history_df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=LATEST_COLUMNS)
 
     df = history_df.copy()
+    if "route" not in df.columns:
+        df["route"] = None
     df["_parsed_ts"] = _parse_utc_timestamps(df["captured_at"])
     df["_raw_ts"] = df["captured_at"].fillna("").astype(str)
     df["_sid"] = pd.to_numeric(df["snapshot_id"], errors="coerce").fillna(-1)
@@ -400,6 +450,10 @@ def build_latest_comparison_df(history_df: pd.DataFrame) -> pd.DataFrame:
         )
         .drop_duplicates(subset=["source_url", "country"], keep="last")
     )
+    latest["country_label"] = [
+        format_country_label(country, route)
+        for country, route in zip(latest["country"], latest["route"])
+    ]
     return (
         latest[LATEST_COLUMNS]
         .sort_values(
@@ -761,7 +815,8 @@ def main() -> None:
                 value="GB",
                 help=(
                     "books.toscrape.com lists GBP prices; override with any 2-letter "
-                    "ISO country code when testing multi-country workflows."
+                    "ISO country code when testing multi-country workflows. "
+                    "Without a proxy (route='direct'), country is only a requested label."
                 ),
             )
             category_input = st.text_input(
@@ -917,8 +972,18 @@ def main() -> None:
             ["Overview & Comparison", "Price History", "Scrape Runs", "Insights & Reviews"]
         )
 
+        has_direct_rows = (
+            "route" in filtered_history.columns
+            and filtered_history["route"].map(_normalize_route_value).eq("direct").any()
+        )
+
         with overview_tab:
             st.subheader("Latest Product Prices")
+            if has_direct_rows:
+                st.info(
+                    "Direct runs (`route='direct'`): `country` is only a requested label, "
+                    "not verified geo-routed proxy egress."
+                )
             latest_df = build_latest_comparison_df(filtered_history)
             if latest_df.empty:
                 st.info("No product snapshots match the current filters.")
@@ -978,6 +1043,10 @@ def main() -> None:
             if filtered_history.empty:
                 st.caption("No snapshots match the current filters.")
             else:
+                if has_direct_rows:
+                    st.caption(
+                        "For rows with `route='direct'`, `country` is only a requested label."
+                    )
                 st.dataframe(filtered_history, width="stretch", hide_index=True)
                 csv_bytes = filtered_history.to_csv(index=False).encode("utf-8")
                 st.download_button(

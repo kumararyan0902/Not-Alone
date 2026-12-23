@@ -317,6 +317,11 @@ def run_pipeline(
                     "country": job["country"],
                     "category": job["category"],
                     "status": "dry_run",
+                    "route": (
+                        None
+                        if job_error is not None
+                        else ("proxy" if safe_proxy is not None else "direct")
+                    ),
                     "proxy": safe_proxy,
                     "raw_records": 0,
                     "cleaned_records": 0,
@@ -373,6 +378,7 @@ def run_pipeline(
                     "country": job["country"],
                     "category": job["category"],
                     "status": "pending",
+                    "route": None,
                     "proxy": None,
                     "raw_records": 0,
                     "cleaned_records": 0,
@@ -383,6 +389,8 @@ def run_pipeline(
                 savepoint_active = False
                 try:
                     proxy = _select_proxy(job["country"])
+                    route = "proxy" if proxy is not None else "direct"
+                    job_result["route"] = route
                     job_result["proxy"] = redact_proxy_dict(proxy)
 
                     if fetch_fn is None:
@@ -460,6 +468,7 @@ def run_pipeline(
                             record,
                             run_id=run_id,
                             captured_at=ts,
+                            route=route,
                             commit=False,
                         )
                         saved_count += 1

@@ -56,6 +56,22 @@ def _normalize_code(value: Any) -> str | None:
     return cleaned.upper() if cleaned is not None else None
 
 
+VALID_ROUTES: frozenset[str] = frozenset({"direct", "proxy"})
+
+
+def _validate_route(value: Any) -> str | None:
+    """Validate an optional snapshot route ('direct' or 'proxy')."""
+    cleaned = _clean_optional_str(value)
+    if cleaned is None:
+        return None
+    normalized = cleaned.lower()
+    if normalized not in VALID_ROUTES:
+        raise ValueError(
+            f"Invalid route {value!r}; expected 'direct', 'proxy', or None"
+        )
+    return normalized
+
+
 def _validate_price(value: Any) -> float | None:
     """Validate an optional non-negative finite price rounded to 2 decimals."""
     if value is None:
@@ -149,6 +165,16 @@ def init_db(
     """
     sql = Path(schema_path).read_text(encoding="utf-8")
     conn.executescript(sql)
+    snapshot_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(price_snapshots)").fetchall()
+    }
+    if snapshot_cols and "route" not in snapshot_cols:
+        conn.execute(
+            "ALTER TABLE price_snapshots "
+            "ADD COLUMN route TEXT CHECK (route IS NULL OR route IN ('direct', 'proxy'))"
+        )
+        conn.commit()
     conn.execute("PRAGMA foreign_keys = ON;")
 
 
@@ -213,6 +239,7 @@ def save_product_snapshot(
     *,
     run_id: int | None = None,
     captured_at: str | None = None,
+    route: str | None = None,
     commit: bool = True,
 ) -> int:
     """Upsert product metadata and append a new timestamped ``price_snapshots`` row.
@@ -238,6 +265,7 @@ def save_product_snapshot(
     availability = _clean_optional_str(product.get("availability"))
 
     country = _normalize_code(product.get("country"))
+    resolved_route = _validate_route(route if route is not None else product.get("route"))
     price = _validate_price(product.get("price"))
     currency = _normalize_code(product.get("currency")) if price is not None else None
     rating = _validate_rating(product.get("rating"))
@@ -265,11 +293,11 @@ def save_product_snapshot(
     snapshot_cursor = conn.execute(
         """
         INSERT INTO price_snapshots (
-            product_id, run_id, country, price, currency, rating, captured_at
+            product_id, run_id, country, route, price, currency, rating, captured_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (product_id, run_id, country, price, currency, rating, ts),
+        (product_id, run_id, country, resolved_route, price, currency, rating, ts),
     )
     if commit:
         conn.commit()
@@ -478,6 +506,7 @@ def get_price_history(
             p.category,
             p.availability,
             ps.country,
+            ps.route,
             ps.price,
             ps.currency,
             ps.rating,

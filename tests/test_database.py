@@ -259,6 +259,88 @@ def test_save_product_snapshot_accepts_phase3_url_and_schema_source_url(
     assert snapshots[1]["country"] == "GB"
 
 
+def test_save_product_snapshot_route_validation_and_migration(
+    tmp_path: Path,
+    conn: sqlite3.Connection,
+) -> None:
+    s_direct = save_product_snapshot(
+        conn,
+        _sample_cleaned_product(url=BOOK_URL_1),
+        route="DIRECT",
+        captured_at="2026-12-24T00:00:00Z",
+    )
+    s_proxy = save_product_snapshot(
+        conn,
+        {**_sample_cleaned_product(url=BOOK_URL_2), "route": "proxy"},
+        captured_at="2026-12-24T00:01:00Z",
+    )
+    s_none = save_product_snapshot(
+        conn,
+        _sample_cleaned_product(url=BOOK_URL_1),
+        captured_at="2026-12-24T00:02:00Z",
+    )
+    routes = {
+        row["snapshot_id"]: row["route"]
+        for row in get_price_history(conn)
+    }
+    assert routes == {s_direct: "direct", s_proxy: "proxy", s_none: None}
+
+    with pytest.raises(ValueError, match="Invalid route"):
+        save_product_snapshot(conn, _sample_cleaned_product(), route="tor")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        product_id = conn.execute("SELECT id FROM products LIMIT 1").fetchone()["id"]
+        conn.execute(
+            "INSERT INTO price_snapshots (product_id, route, captured_at) VALUES (?, ?, ?)",
+            (product_id, "vpn", "2026-12-24T00:03:00Z"),
+        )
+
+    # Older DB without route column gains the column via init_db.
+    legacy_db = tmp_path / "legacy_no_route.db"
+    legacy_conn = get_connection(legacy_db)
+    try:
+        legacy_conn.executescript(
+            """
+            CREATE TABLE scrape_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                target_country TEXT,
+                status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+                notes TEXT
+            );
+            CREATE TABLE products (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_url TEXT NOT NULL UNIQUE,
+                title TEXT,
+                category TEXT,
+                availability TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE price_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                run_id INTEGER,
+                country TEXT,
+                price REAL CHECK (price IS NULL OR price >= 0),
+                currency TEXT,
+                rating INTEGER CHECK (rating IS NULL OR rating BETWEEN 1 AND 5),
+                captured_at TEXT NOT NULL,
+                FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+                FOREIGN KEY (run_id) REFERENCES scrape_runs(id) ON DELETE SET NULL
+            );
+            INSERT INTO products (source_url, title, created_at) VALUES ('https://example.com/1', 'Old', '2026-01-01T00:00:00Z');
+            INSERT INTO price_snapshots (product_id, country, price, currency, captured_at) VALUES (1, 'GB', 10.0, 'GBP', '2026-01-01T00:00:00Z');
+            """
+        )
+        init_db(legacy_conn)
+        history = get_price_history(legacy_conn)
+        assert len(history) == 1
+        assert history[0]["route"] is None
+    finally:
+        legacy_conn.close()
+
+
 def test_save_product_snapshot_none_price_forces_currency_none(
     conn: sqlite3.Connection,
 ) -> None:

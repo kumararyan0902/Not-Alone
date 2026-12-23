@@ -109,6 +109,7 @@ def _sample_history_df() -> pd.DataFrame:
                 "category": "Travel",
                 "availability": "In stock",
                 "country": "GB",
+                "route": "direct",
                 "price": 20.0,
                 "currency": "GBP",
                 "rating": 4,
@@ -123,6 +124,7 @@ def _sample_history_df() -> pd.DataFrame:
                 "category": "Travel",
                 "availability": "In stock",
                 "country": "GB",
+                "route": "proxy",
                 "price": 18.0,
                 "currency": "GBP",
                 "rating": 5,
@@ -137,6 +139,7 @@ def _sample_history_df() -> pd.DataFrame:
                 "category": "Travel",
                 "availability": "In stock",
                 "country": "US",
+                "route": "direct",
                 "price": 24.0,
                 "currency": "USD",
                 "rating": 4,
@@ -151,6 +154,7 @@ def _sample_history_df() -> pd.DataFrame:
                 "category": None,
                 "availability": "Out of stock",
                 "country": "GB",
+                "route": None,
                 "price": None,
                 "currency": None,
                 "rating": 2,
@@ -365,6 +369,20 @@ def test_build_latest_and_country_pivot_dfs() -> None:
     ].iloc[0]
     assert gb_a["price"] == 18.0
     assert gb_a["rating"] == 5
+    assert gb_a["route"] == "proxy"
+    assert gb_a["country_label"] == "GB (proxy)"
+
+    us_a = latest[
+        (latest["source_url"] == "https://books.toscrape.com/catalogue/a/index.html")
+        & (latest["country"] == "US")
+    ].iloc[0]
+    assert us_a["route"] == "direct"
+    assert us_a["country_label"] == "US (requested label)"
+
+    gb_b = latest[
+        (latest["source_url"] == "https://books.toscrape.com/catalogue/b/index.html")
+    ].iloc[0]
+    assert gb_b["country_label"] == "GB (route unknown)"
 
     single_country_latest = latest[latest["country"] == "GB"]
     assert dashboard.build_country_pivot_df(single_country_latest).empty
@@ -599,6 +617,85 @@ def test_load_dashboard_data_reviews_absent_and_present(tmp_path: Path) -> None:
     assert len(present["reviews_df"]) == 1
     assert present["reviews_df"].iloc[0]["sentiment_label"] == "positive"
     assert present["reviews_df"].iloc[0]["title"] == "Book (Vol. 1) [Sale]"
+
+
+def test_dashboard_direct_country_label_and_legacy_db_without_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert dashboard.format_country_label("gb", "direct") == "GB (requested label)"
+    assert dashboard.format_country_label("us", "proxy") == "US (proxy)"
+    assert dashboard.format_country_label("de", None) == "DE (route unknown)"
+
+    legacy_db = tmp_path / "legacy.db"
+    with contextlib.closing(sqlite3.connect(legacy_db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE scrape_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                target_country TEXT,
+                status TEXT NOT NULL,
+                notes TEXT
+            );
+            CREATE TABLE products (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_url TEXT NOT NULL UNIQUE,
+                title TEXT,
+                category TEXT,
+                availability TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE price_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id INTEGER NOT NULL,
+                run_id INTEGER,
+                country TEXT,
+                price REAL,
+                currency TEXT,
+                rating INTEGER,
+                captured_at TEXT NOT NULL
+            );
+            INSERT INTO products (source_url, title, category, created_at)
+                VALUES ('https://books.toscrape.com/catalogue/old_1/index.html', 'Legacy Book', 'Travel', '2026-01-01T00:00:00Z');
+            INSERT INTO price_snapshots (product_id, country, price, currency, rating, captured_at)
+                VALUES (1, 'GB', 12.5, 'GBP', 4, '2026-01-01T00:00:00Z');
+            """
+        )
+    loaded = dashboard.load_dashboard_data(legacy_db)
+    assert loaded["has_schema"] is True
+    assert list(loaded["history_df"].columns) == dashboard.HISTORY_COLUMNS
+    assert loaded["history_df"].iloc[0]["route"] is None
+
+    direct_db = tmp_path / "direct.db"
+    with contextlib.closing(get_connection(direct_db)) as conn:
+        init_db(conn)
+        save_products_batch(
+            conn,
+            [
+                {
+                    "url": "https://books.toscrape.com/catalogue/direct_1/index.html",
+                    "title": "Direct Book",
+                    "category": "Travel",
+                    "country": "US",
+                    "route": "direct",
+                    "price": 15.0,
+                    "currency": "GBP",
+                    "rating": 4,
+                }
+            ],
+            target_country="US",
+            captured_at="2026-01-10T10:00:00Z",
+        )
+    monkeypatch.setenv("DB_PATH", str(direct_db))
+    monkeypatch.setenv("LOG_PATH", "none")
+
+    at = AppTest.from_file(str(DASHBOARD_PATH))
+    at.run(timeout=20)
+    assert not at.exception
+    assert not at.warning
+    assert any("requested label" in info.value for info in at.info)
 
 
 def test_apptest_insights_tab_renders_four_tabs_without_warnings_or_stale_caption(

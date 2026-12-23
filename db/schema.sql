@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS price_snapshots (
     product_id INTEGER NOT NULL,
     run_id INTEGER,
     country TEXT,
+    route TEXT CHECK (route IS NULL OR route IN ('direct', 'proxy')),
     price REAL CHECK (price IS NULL OR price >= 0),
     currency TEXT,
     rating INTEGER CHECK (rating IS NULL OR rating BETWEEN 1 AND 5),
