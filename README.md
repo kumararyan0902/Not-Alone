@@ -42,6 +42,7 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 │   ├── fixtures/
 │   ├── test_books.py
 │   ├── test_cleaner.py
+│   ├── test_database.py
 │   ├── test_fetch_page.py
 │   └── test_parser.py
 ├── .env.example
@@ -103,7 +104,7 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 
 The flat top-level package layout intentionally keeps active vertical-slice modules alongside planned stubs until later phases replace or integrate them:
 
-- Active slices: `fetcher/fetch_page.py`, `parser/books.py` (uses BeautifulSoup with `"html.parser"`), and `cleaner/cleaner.py` (stdlib only).
+- Active slices: `fetcher/fetch_page.py`, `parser/books.py` (uses BeautifulSoup with `"html.parser"`), `cleaner/cleaner.py` (stdlib only), and `db/database.py` (stdlib only, SQLite rollback journal).
 - Planned stubs: `fetcher/fetcher.py`, `fetcher/proxy_manager.py`, and `parser/parser.py` (specifies `"lxml"` for future full-site parsing).
 
 ## Roadmap
@@ -112,7 +113,7 @@ The flat top-level package layout intentionally keeps active vertical-slice modu
 - [x] **Phase 1:** Single-page HTTP fetcher (`fetcher/fetch_page.py`, `f90c621`)
 - [x] **Phase 2:** Category listing parser (`parser/books.py`, `75893bc`)
 - [x] **Phase 3:** Cleaning, normalization & deduplication (`cleaner/cleaner.py`)
-- [ ] **Phase 4:** SQLite history storage (`db/schema.sql`, `db/database.py`)
+- [x] **Phase 4:** SQLite history storage (`db/schema.sql`, `db/database.py`)
 - [ ] **Phase 5:** Robust/polite fetching (`fetcher/fetcher.py`)
 - [ ] **Phase 6:** Proxies & geo-targeting (`fetcher/proxy_manager.py`)
 - [ ] **Phase 7:** Config & pipeline orchestration (`config.py`, `pipeline.py`)
@@ -251,6 +252,56 @@ python -m cleaner.cleaner --input raw_books.json --keep-duplicates
 | --- | --- |
 | `0` | Input JSON list cleaned successfully (JSON array printed to stdout; input, cleaned, and dropped counts printed to stderr). |
 | `1` | Input file could not be read, JSON was invalid, or the top-level JSON value was not a list (error printed to stderr, nothing to stdout). |
+
+## Phase 4
+
+Persist cleaned product snapshots, run metadata, and future customer reviews in SQLite using `db/schema.sql` and `db/database.py` (Python standard library only).
+
+### Schema Overview
+
+`db/schema.sql` defines 4 normalized, idempotent tables with foreign keys (`PRAGMA foreign_keys = ON` enabled on every connection) and indexes for category, history, country, run, and review lookups:
+
+| Table | Purpose | Key Design Details |
+| --- | --- | --- |
+| `scrape_runs` | Tracks each ingestion batch (`started_at`, `finished_at`, `target_country`, `status`, `notes`). | `status` constrained to `'running'`, `'completed'`, or `'failed'`. |
+| `products` | Stable product identity (`source_url`, `title`, `category`, `availability`, `created_at`). | Upserted on `UNIQUE source_url`; preserves `created_at` and never overwrites non-null metadata with `NULL`. |
+| `price_snapshots` | Append-only historical observations (`product_id`, `run_id`, `country`, `price`, `currency`, `rating`, `captured_at`). | Never overwritten so price/rating history is preserved across runs. `ON DELETE CASCADE` from `products`; `ON DELETE SET NULL` from `scrape_runs`. |
+| `reviews` | Deduplicated customer reviews (`product_id`, `reviewer`, `rating`, `text`, `reviewed_at`, `sentiment_label`, `sentiment_score`, `dedupe_key`). | Adds `dedupe_key` (SHA-256 hex digest of normalized `(reviewer, rating, text, reviewed_at)`) so `UNIQUE (product_id, dedupe_key)` deduplicates reliably even when nullable fields are `NULL`. |
+
+### Phase 3 → Phase 4 Key Mapping
+
+- `url` → `source_url` (schema key `source_url` is also accepted directly).
+- All remaining Phase 3 keys (`title`, `price`, `currency`, `rating`, `category`, `availability`, `country`) map 1:1.
+
+### Storage Notes
+
+- **Default DB path:** `data/not_alone.db` (gitignored via `data/*.db`), overridable with `--db-path` or the `DB_PATH` process environment variable. Automatic `.env` loading remains in planned Phase 7 (`config.py`).
+- **Journal mode:** Keeps SQLite's default single-file rollback journal mode (no `-wal`/`-shm` sidecar files).
+
+### End-to-End Phase 2 → 3 → 4 Run (PowerShell)
+
+```powershell
+# PowerShell-safe UTF-8 workflow (Windows PowerShell 5.1+)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+.\.venv\Scripts\python.exe -m db.database init
+
+# Scrape -> Clean -> Ingest (run again later to accumulate price history)
+.\.venv\Scripts\python.exe -m parser.books | Set-Content -Encoding utf8 raw_books.json
+.\.venv\Scripts\python.exe -m cleaner.cleaner --input raw_books.json --country GB | Set-Content -Encoding utf8 cleaned_books.json
+.\.venv\Scripts\python.exe -m db.database ingest --input cleaned_books.json --country GB
+Remove-Item raw_books.json, cleaned_books.json
+
+# Query price changes and per-product history
+.\.venv\Scripts\python.exe -m db.database changes --changed-only
+.\.venv\Scripts\python.exe -m db.database history --url "https://books.toscrape.com/catalogue/its-only-the-himalayas_981/index.html"
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Subcommand (`init`, `ingest`, `changes`, `history`) succeeded (JSON printed to stdout; concise summary to stderr). |
+| `1` | Input/JSON/validation error, SQLite error, or missing database file on `changes`/`history` (error printed to stderr, nothing to stdout). |
 
 ## Ethics
 
