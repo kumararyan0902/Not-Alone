@@ -57,6 +57,15 @@ def _extract_rating(card: Any) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _extract_availability(card: Any) -> str | None:
+    """Return collapsed text from p.availability, or None when missing or blank."""
+    availability_tag = card.select_one("p.availability")
+    if availability_tag is None:
+        return None
+    cleaned = re.sub(r"\s+", " ", availability_tag.get_text()).strip()
+    return cleaned or None
+
+
 def parse_books(html: str, base_url: str) -> list[dict[str, str | None]]:
     """Extract raw book dictionaries from each article.product_pod in page order."""
     soup = BeautifulSoup(html, "html.parser")
@@ -70,6 +79,7 @@ def parse_books(html: str, base_url: str) -> list[dict[str, str | None]]:
                 "price": _extract_price(card),
                 "rating": _extract_rating(card),
                 "url": _extract_url(link, base_url),
+                "availability": _extract_availability(card),
             }
         )
 

@@ -65,12 +65,14 @@ def test_parse_books_two_complete_books_in_order() -> None:
             "price": "£45.17",
             "rating": "Two",
             "url": "https://books.toscrape.com/catalogue/its-only-the-himalayas_981/index.html",
+            "availability": None,
         },
         {
             "title": "Full Moon over Noah’s Ark",
             "price": "£49.43",
             "rating": "Four",
             "url": "https://books.toscrape.com/catalogue/full-moon-over-noahs-ark_811/index.html",
+            "availability": None,
         },
     ]
 
@@ -99,6 +101,7 @@ def test_parse_books_missing_price_sets_only_price_to_none() -> None:
             "price": None,
             "rating": "One",
             "url": "https://example.com/books/no-price_1/index.html",
+            "availability": None,
         }
     ]
 
@@ -142,6 +145,7 @@ def test_parse_books_whitespace_title_and_price_give_none() -> None:
             "price": None,
             "rating": "Three",
             "url": "https://example.com/books/book_2/index.html",
+            "availability": None,
         }
     ]
 
@@ -158,12 +162,14 @@ def test_parse_books_missing_title_attribute_and_missing_link() -> None:
             "price": "£18.25",
             "rating": "Two",
             "url": "https://example.com/books/missing-title_1/index.html",
+            "availability": None,
         },
         {
             "title": None,
             "price": "£22.99",
             "rating": "Five",
             "url": None,
+            "availability": None,
         },
     ]
 
@@ -276,6 +282,39 @@ def test_main_returns_2_on_invalid_url(
     assert "Traceback" not in captured.err
 
 
+def test_parse_books_extracts_availability() -> None:
+    html = """
+    <article class="product_pod">
+      <p class="star-rating Four"></p>
+      <h3><a href="a/index.html" title="Book A">Book A</a></h3>
+      <p class="price_color">£12.00</p>
+      <p class="instock availability">
+        <i class="icon-ok"></i>
+        In stock
+      </p>
+    </article>
+    <article class="product_pod">
+      <p class="star-rating Three"></p>
+      <h3><a href="b/index.html" title="Book B">Book B</a></h3>
+      <p class="price_color">£15.00</p>
+      <p class="outofstock availability">Out
+        of   stock</p>
+    </article>
+    <article class="product_pod">
+      <p class="star-rating Two"></p>
+      <h3><a href="c/index.html" title="Book C">Book C</a></h3>
+      <p class="price_color">£9.00</p>
+      <p class="instock availability">   </p>
+    </article>
+    """
+    books = parse_books(html, "https://books.toscrape.com/catalogue/index.html")
+    assert [book["availability"] for book in books] == [
+        "In stock",
+        "Out of stock",
+        None,
+    ]
+
+
 @pytest.mark.live
 def test_live_default_url_parses_11_books() -> None:
     response = fetch(DEFAULT_URL)
@@ -284,6 +323,6 @@ def test_live_default_url_parses_11_books() -> None:
     assert response.status_code == 200
     assert len(books) == 11
     for book in books:
-        assert set(book.keys()) == {"title", "price", "rating", "url"}
+        assert set(book.keys()) == {"title", "price", "rating", "url", "availability"}
         assert all(value is not None for value in book.values())
         assert book["price"].startswith("£")

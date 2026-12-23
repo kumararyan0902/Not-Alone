@@ -115,6 +115,50 @@ class TestPlanJobs:
 
 
 class TestRunPipelineOffline:
+    def test_availability_flows_from_card_to_db(self, tmp_path: Path) -> None:
+        html = """
+        <html><body>
+          <article class="product_pod">
+            <p class="star-rating Four"></p>
+            <h3><a href="../../../in-stock_1/index.html" title="Available Book">Available</a></h3>
+            <div class="product_price">
+              <p class="price_color">£21.50</p>
+              <p class="instock availability"><i class="icon-ok"></i>\n    In stock\n</p>
+            </div>
+          </article>
+          <article class="product_pod">
+            <p class="star-rating Two"></p>
+            <h3><a href="../../../out-stock_2/index.html" title="Sold Out Book">Sold Out</a></h3>
+            <div class="product_price">
+              <p class="price_color">£19.00</p>
+              <p class="outofstock availability">Out of stock</p>
+            </div>
+          </article>
+        </body></html>
+        """
+        db_file = tmp_path / "availability.db"
+        cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
+        summary = pipeline.run_pipeline(
+            [{"url": BASE_CAT_URL, "category": "Travel"}],
+            settings=cfg,
+            fetch_fn=lambda url, **kw: html,
+        )
+        assert summary["status"] == "completed"
+        assert summary["saved_snapshots"] == 2
+
+        conn = db.get_connection(db_file)
+        try:
+            avail_by_title = {
+                row["title"]: row["availability"]
+                for row in db.get_price_history(conn)
+            }
+            assert avail_by_title == {
+                "Available Book": "In stock",
+                "Sold Out Book": "Out of stock",
+            }
+        finally:
+            conn.close()
+
     def test_two_run_end_to_end_tracks_price_change(self, tmp_path: Path) -> None:
         db_file = tmp_path / "two_run.db"
         cfg = config.Settings(db_path=str(db_file), target_country="GB", log_path="")
