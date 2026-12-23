@@ -104,6 +104,60 @@ user request -> job planner -> proxy -> fetcher -> parser -> cleaner -> database
 - [ ] **Phase 9:** End-to-end pipeline orchestration (`src/pipeline.py`)
 - [ ] **Phase 10:** Interactive Streamlit dashboard (`app/dashboard.py`)
 
+## Phase 1
+
+Fetch a single web page with `requests` and inspect the HTTP request and response using `fetcher/fetch_page.py`.
+
+### Setup
+
+Activate the virtual environment and install dependencies:
+
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+```bash
+# macOS / Linux
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### Run
+
+```bash
+# Fetch the default URL (https://books.toscrape.com/)
+python -m fetcher.fetch_page
+
+# Save the full output to a local file (ignored by Git)
+python -m fetcher.fetch_page > phase1_output.txt
+
+# Fetch a missing page (expects exit code 1)
+python -m fetcher.fetch_page https://books.toscrape.com/does-not-exist
+
+# Pass an invalid URL (expects exit code 2)
+python -m fetcher.fetch_page not-a-url
+```
+
+### Test
+
+```bash
+# Run offline unit tests
+python -m pytest -m "not live" -v
+
+# Run live network test
+python -m pytest -m live -v
+```
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Status `200 OK` received. |
+| `1` | Another HTTP status code was received (all request and response details are still printed). |
+| `2` | Request failed before receiving a response (timeout, connection error, or invalid URL / other `RequestException`). |
+
 ## Ethics
 
 Not-Alone is built strictly for educational and ethical data collection. This project **only scrapes websites that permit automated access**, **respects `robots.txt` directives and rate limits**, avoids overloading target servers, and **uses practice sites such as [books.toscrape.com](https://books.toscrape.com/)** for development and testing. Do not use this project to bypass access controls, collect private personal data, or violate any website's terms of service.
