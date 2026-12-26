@@ -6,6 +6,7 @@ venv/
 .env
 .env.*
 !.env.example
+private/
 
 # Local databases, logs, and scratch/snapshot folders (never commit scraped data)
 data/*.db
