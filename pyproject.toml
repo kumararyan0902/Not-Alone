@@ -1,0 +1,22 @@
+[project]
+name = "not-alone"
+version = "0.1.0"
+description = "Automated Competitive Intelligence Platform for B2B SaaS"
+requires-python = ">=3.14"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+markers = [
+    "integration: tests requiring live Redis / Celery worker services",
+    "destructive_db: CI-only tests that run migrations/downgrades or drop tables on temporary PostgreSQL",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
