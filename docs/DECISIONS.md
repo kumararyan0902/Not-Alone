@@ -250,6 +250,14 @@ These entries cover why the earlier price tracker was dropped and only the scrap
 - **Lesson:** Confirm whether a repo is public before committing local notes, logs, or docs.
 - **Details:** 26 Dec 2026 | Chat: `1b09c6af` | Active | Verified by AI (GitHub API + `.git/info/exclude`) | Files: `.git/info/exclude`.
 
+### L23. Stage 0 Browser Check Confirmed
+- **What we did:** Opened `http://localhost:5173` locally, checked the four health cards (API, Database, Redis, Celery Worker), and clicked **Run Celery Test Job** end to end.
+- **Why:** Confirm the dashboard, FastAPI, Supabase, Redis, and Windows `--pool=solo` worker work together in a real browser. *(Discussed at the time.)*
+- **Other option:** Rely only on automated tests and CI. *(Added later by AI — rejected.)*
+- **What broke:** Nothing.
+- **Lesson:** Run a quick manual browser click-through after building the UI; automated builds miss wiring issues.
+- **Details:** 26 Dec 2026 | Chat: `1b09c6af` | Active | Confirmed by me (26 Dec 2026) | Files: `web/src/App.tsx`, `app/api/routes/health.py`.
+
 ---
 
 ## Step 3 History Review Progress
