@@ -42,6 +42,19 @@ def test_migration_0002_enables_rls_on_alembic_version() -> None:
     assert "ALTER TABLE alembic_version DISABLE ROW LEVEL SECURITY;" in source
 
 
+def test_migration_0003_revokes_public_api_grants() -> None:
+    migration_file = REPO_ROOT / "alembic" / "versions" / "0003_revoke_public_api_grants.py"
+    source = Path(migration_file).read_text(encoding="utf-8")
+    assert 'revision: str = "0003_revoke_public_api_grants"' in source
+    assert 'down_revision: str | Sequence[str] | None = "0002_rls_alembic_version"' in source
+    assert "ARRAY['anon', 'authenticated']" in source
+    assert "SELECT 1 FROM pg_roles WHERE rolname = role_name" in source
+    assert "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM %I" in source
+    assert "ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public" in source
+    assert "REVOKE ALL PRIVILEGES ON TABLES FROM %I" in source
+    assert "current_user" in source
+
+
 @pytest.mark.destructive_db
 def test_migrations_upgrade_downgrade_upgrade_and_constraints(
     safe_test_database_url: str,
@@ -124,4 +137,122 @@ def test_migrations_upgrade_downgrade_upgrade_and_constraints(
             )
             assert rls_final == {"worker_pings": True, "alembic_version": True}
     finally:
+        engine.dispose()
+
+
+@pytest.mark.destructive_db
+def test_migration_0003_revokes_grants_and_defaults_for_api_roles(
+    safe_test_database_url: str,
+) -> None:
+    cfg = _alembic_config(safe_test_database_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0002_rls_alembic_version")
+
+    engine = create_engine(safe_test_database_url, future=True)
+    roles = ("anon", "authenticated")
+    privs = (
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
+        "MAINTAIN",
+    )
+    try:
+        with engine.begin() as conn:
+            for role in roles:
+                conn.execute(
+                    text(
+                        f"DO $$ BEGIN "
+                        f"IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN "
+                        f"CREATE ROLE {role} NOLOGIN; "
+                        f"END IF; END $$;"
+                    )
+                )
+            conn.execute(
+                text("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO anon, authenticated;")
+            )
+            conn.execute(
+                text(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_USER IN SCHEMA public "
+                    "GRANT ALL PRIVILEGES ON TABLES TO anon, authenticated;"
+                )
+            )
+            before_count = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.role_table_grants "
+                    "WHERE table_schema = 'public' "
+                    "AND grantee IN ('anon', 'authenticated') "
+                    "AND table_name IN ('worker_pings', 'alembic_version')"
+                )
+            ).scalar_one()
+            assert before_count > 0
+
+        command.upgrade(cfg, "head")
+
+        with engine.begin() as conn:
+            after_rows = conn.execute(
+                text(
+                    "SELECT table_name, grantee, privilege_type "
+                    "FROM information_schema.role_table_grants "
+                    "WHERE table_schema = 'public' "
+                    "AND grantee IN ('anon', 'authenticated')"
+                )
+            ).fetchall()
+            assert after_rows == []
+
+            for tbl in ("public.worker_pings", "public.alembic_version"):
+                for role in roles:
+                    for priv in privs:
+                        allowed = conn.execute(
+                            text("SELECT has_table_privilege(:role, :tbl, :priv)"),
+                            {"role": role, "tbl": tbl, "priv": priv},
+                        ).scalar_one()
+                        assert allowed is False, f"{role} unexpectedly has {priv} on {tbl}"
+
+            # Verify default privileges for new tables created by the migration role.
+            conn.execute(
+                text("CREATE TABLE public._ci_default_priv_check (id integer PRIMARY KEY);")
+            )
+            new_table_grants = conn.execute(
+                text(
+                    "SELECT grantee, privilege_type "
+                    "FROM information_schema.role_table_grants "
+                    "WHERE table_schema = 'public' "
+                    "AND table_name = '_ci_default_priv_check' "
+                    "AND grantee IN ('anon', 'authenticated')"
+                )
+            ).fetchall()
+            assert new_table_grants == []
+
+            for role in roles:
+                for priv in privs:
+                    allowed = conn.execute(
+                        text("SELECT has_table_privilege(:role, :tbl, :priv)"),
+                        {"role": role, "tbl": "public._ci_default_priv_check", "priv": priv},
+                    ).scalar_one()
+                    assert allowed is False, f"{role} inherited {priv} on new table"
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS public._ci_default_priv_check;"))
+            for role in roles:
+                exists = conn.execute(
+                    text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :role)"),
+                    {"role": role},
+                ).scalar_one()
+                if exists:
+                    conn.execute(
+                        text(
+                            f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role};"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "ALTER DEFAULT PRIVILEGES FOR ROLE CURRENT_USER IN SCHEMA public "
+                            f"REVOKE ALL PRIVILEGES ON TABLES FROM {role};"
+                        )
+                    )
+                    conn.execute(text(f"DROP ROLE {role};"))
         engine.dispose()
