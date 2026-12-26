@@ -1,25 +1,44 @@
-# Virtual environment
+# Virtual environments
 .venv/
 venv/
 
 # Environment variables and secrets (never commit real secrets)
 .env
+.env.*
+!.env.example
 
-# Local database and logs
+# Local databases, logs, and scratch/snapshot folders (never commit scraped data)
 data/*.db
+data/snapshots/
+data/raw/
+data/exports/
+data/scratch/
+scratch/
 logs/*.log
 phase1_output.txt
+*.gz
+*.zst
 
 # Keep placeholder files tracked
 !data/.gitkeep
 !logs/.gitkeep
 
-# Python cache and test artifacts
+# Python cache, coverage, and tool artifacts
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies and build artifacts
+node_modules/
+web/dist/
+web/.vite/
 
 # OS and editor files
 .DS_Store
+Thumbs.db
 .idea/
 .vscode/
