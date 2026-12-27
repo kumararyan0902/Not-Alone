@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from alembic import command
 from app.core.config import REPO_ROOT
-from app.db.models import WorkerPing
+from app.db.models import BlockedDomain, Competitor, DiscoveryRun, WorkerPing
 
 
 def _alembic_config(url: str) -> Config:
@@ -86,11 +86,20 @@ def test_migrations_upgrade_downgrade_upgrade_and_constraints(
                     text(
                         "SELECT tablename, rowsecurity FROM pg_tables "
                         "WHERE schemaname = 'public' "
-                        "AND tablename IN ('worker_pings', 'alembic_version')"
+                        "AND tablename IN ("
+                        "'worker_pings', 'alembic_version', "
+                        "'discovery_runs', 'competitors', 'blocked_domains'"
+                        ")"
                     )
                 ).fetchall()
             )
-            assert rls_rows == {"worker_pings": True, "alembic_version": True}
+            assert rls_rows == {
+                "worker_pings": True,
+                "alembic_version": True,
+                "discovery_runs": True,
+                "competitors": True,
+                "blocked_domains": True,
+            }
 
         # Reject invalid status
         with Session(engine) as session:
@@ -203,7 +212,13 @@ def test_migration_0003_revokes_grants_and_defaults_for_api_roles(
             ).fetchall()
             assert after_rows == []
 
-            for tbl in ("public.worker_pings", "public.alembic_version"):
+            for tbl in (
+                "public.worker_pings",
+                "public.alembic_version",
+                "public.discovery_runs",
+                "public.competitors",
+                "public.blocked_domains",
+            ):
                 for role in roles:
                     for priv in privs:
                         allowed = conn.execute(
@@ -256,3 +271,125 @@ def test_migration_0003_revokes_grants_and_defaults_for_api_roles(
                     )
                     conn.execute(text(f"DROP ROLE {role};"))
         engine.dispose()
+
+
+def test_migration_0004_enables_rls_and_unique_domains() -> None:
+    migration_file = REPO_ROOT / "alembic" / "versions" / "0004_stage1_discovery.py"
+    source = Path(migration_file).read_text(encoding="utf-8")
+    assert 'revision: str = "0004_stage1_discovery"' in source
+    assert 'down_revision: str | Sequence[str] | None = "0003_revoke_public_api_grants"' in source
+    assert "ALTER TABLE discovery_runs ENABLE ROW LEVEL SECURITY;" in source
+    assert "ALTER TABLE competitors ENABLE ROW LEVEL SECURITY;" in source
+    assert "ALTER TABLE blocked_domains ENABLE ROW LEVEL SECURITY;" in source
+    assert 'sa.UniqueConstraint("domain", name=op.f("uq_competitors_domain"))' in source
+    assert 'sa.UniqueConstraint("domain", name=op.f("uq_blocked_domains_domain"))' in source
+    assert "ON CONFLICT (domain) DO NOTHING" in source
+    assert "ARRAY['anon', 'authenticated']" in source
+
+
+@pytest.mark.destructive_db
+def test_stage1_constraints_seed_and_selection_durability(
+    safe_test_database_url: str,
+) -> None:
+    cfg = _alembic_config(safe_test_database_url)
+    command.upgrade(cfg, "head")
+
+    engine = create_engine(safe_test_database_url, future=True)
+    selected_id = uuid4()
+    try:
+        with Session(engine) as session:
+            seeded_count = session.execute(
+                text("SELECT COUNT(*) FROM blocked_domains")
+            ).scalar_one()
+            assert seeded_count >= 40
+
+            # Duplicate domain in blocked_domains rejected
+            session.add(BlockedDomain(id=uuid4(), domain="g2.com", category="review"))
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # Uppercase / URL domain rejected by CHECK constraint
+            session.add(BlockedDomain(id=uuid4(), domain="Example.com", category="other"))
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # Invalid blocklist category rejected
+            session.add(BlockedDomain(id=uuid4(), domain="badcat.example", category="ads"))
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # Invalid discovery_runs region rejected
+            session.add(
+                DiscoveryRun(
+                    id=uuid4(),
+                    provider="fake",
+                    category="CRM",
+                    region="mars",
+                    query="CRM",
+                    status="succeeded",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # Valid competitor selected and duplicate domain rejected
+            session.add(
+                Competitor(
+                    id=selected_id,
+                    domain="acme.co.in",
+                    display_name="Acme India",
+                    discovered_region="india",
+                    category="GST billing software",
+                    source_url="https://acme.co.in/",
+                    is_selected=True,
+                )
+            )
+            session.commit()
+
+            session.add(
+                Competitor(
+                    id=uuid4(),
+                    domain="acme.co.in",
+                    display_name="Duplicate Acme",
+                    discovered_region="global",
+                    category="CRM",
+                    source_url="https://www.acme.co.in/",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # Uppercase competitor domain rejected
+            session.add(
+                Competitor(
+                    id=uuid4(),
+                    domain="UPPER.com",
+                    display_name="Upper",
+                    discovered_region="global",
+                    category="CRM",
+                    source_url="https://upper.com/",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+    finally:
+        engine.dispose()
+
+    # Reopen brand-new engine to prove selection persists across restart.
+    engine2 = create_engine(safe_test_database_url, future=True)
+    try:
+        with Session(engine2) as session:
+            persisted = session.get(Competitor, selected_id)
+            assert persisted is not None
+            assert persisted.domain == "acme.co.in"
+            assert persisted.is_selected is True
+            session.delete(persisted)
+            session.commit()
+    finally:
+        engine2.dispose()

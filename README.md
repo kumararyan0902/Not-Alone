@@ -4,14 +4,21 @@ Automated Competitive Intelligence Platform for B2B SaaS (India + global, single
 
 > Legacy price-tracker code is preserved on git tag `legacy-price-tracker`. The active rebuild lives on branch `rebuild`.
 
-## Current Milestone: Stage 0 — Foundation
+## Current Milestone: Stage 0 (Foundation) + Stage 1 (Discovery)
 
 Stage 0 provides:
 - FastAPI service with open `GET /api/v1/health` (API, PostgreSQL + Alembic head, Redis, Celery worker) and optionally token-protected `/api/v1/ops/ping-worker*` endpoints.
-- Synchronous SQLAlchemy 2.x (`psycopg` 3) + Alembic migrations with Row-Level Security (RLS) enabled on every table (`0001_stage0_foundation` creates `worker_pings` only).
+- Synchronous SQLAlchemy 2.x (`psycopg` 3) + Alembic migrations with Row-Level Security (RLS) enabled on every table (`0001`–`0003`).
 - Celery background worker backed by Redis (WSL Ubuntu on local Windows dev; Linux `prefork` in CI).
-- Minimal React + TypeScript + Vite monitoring dashboard (`web/`).
-- GitHub Actions CI with temporary PostgreSQL 17 and Redis 7 service containers.
+- Minimal React + TypeScript + Vite interface (`web/`).
+- GitHub Actions CI with temporary PostgreSQL 17 and Redis 7 service containers (no Tavily key required; tests use a fake provider).
+
+Stage 1 adds:
+- `SearchProvider` interface + `TavilySearchProvider` (`basic` depth, `max_results=20`, no `exclude_domains` sent to Tavily, `country="india"` for India mode).
+- Offline registrable-domain normalization (`tldextract`, handles `.co.in`), deduplication, automatic multi-product subdomain/path collision flagging (ignoring `www`, `app`, `blog`, `docs`, `help`, `support`, etc.).
+- DB-backed editable blocklist (`blocked_domains`, seeded with 48 starter domains in `0004_stage1_discovery`), local-only filtering showing every blocked hit with its matching rule and category, and merged URLs per domain.
+- `/api/v1/discovery/*` endpoints (protected by `API_ACCESS_TOKEN` whenever configured) and a plain **Discovery** default tab in `web/` beside **System Status**.
+- `scripts/eval_discovery.py`: 20-query India/Global evaluation script (`--dry-run`, `--live`, `--query-mode with-saas|without-saas|both`, read-only DB blocklist default, partial-CSV `--score`).
 
 See [docs/DECISIONS.md](docs/DECISIONS.md) for key architectural decisions and tradeoffs.
 
@@ -36,6 +43,7 @@ python -m venv .venv
 Copy-Item .env.example .env
 # Edit .env and set DATABASE_URL and DIRECT_DATABASE_URL to your Supabase Session pooler URI (port 5432)
 # with ?sslmode=require. Percent-encode special characters in the password (e.g. @ -> %40).
+# For Stage 1 live searches, add TAVILY_API_KEY=tvly-... ONLY in local .env (never commit it).
 # Keep TEST_DATABASE_URL blank and ALLOW_DESTRUCTIVE_DB_TESTS=false locally.
 
 # 3. Verify Redis in WSL is reachable from Windows
@@ -80,8 +88,16 @@ Pop-Location
 # Lint
 .\.venv\Scripts\ruff.exe check .
 
-# Local tests (unit + isolated live Redis/Celery echo on DBs /2 and /3; destructive DB tests skipped)
+# Local offline tests (fake provider + MockTransport; touches no Supabase or Redis)
+.\.venv\Scripts\python.exe -m pytest -m "not integration and not destructive_db" -v
+
+# Full local tests (also runs isolated live Redis/Celery echo on DBs /2 and /3; destructive DB tests skipped)
 .\.venv\Scripts\python.exe -m pytest -v
+
+# Stage 1 evaluation script (outputs saved to git-ignored data/exports/)
+.\.venv\Scripts\python.exe -m scripts.eval_discovery --dry-run --query-mode both
+.\.venv\Scripts\python.exe -m scripts.eval_discovery --live --query-mode both
+.\.venv\Scripts\python.exe -m scripts.eval_discovery --score data\exports\<your_file>.csv
 
 # Frontend typecheck and production build
 Push-Location web

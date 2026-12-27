@@ -35,6 +35,9 @@ def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "API_ACCESS_TOKEN",
         "CORS_ALLOWED_ORIGINS",
         "WORKER_HEALTH_TIMEOUT_SECONDS",
+        "TAVILY_API_KEY",
+        "TAVILY_TIMEOUT_SECONDS",
+        "TAVILY_MAX_RESULTS",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -194,3 +197,33 @@ def test_redacting_filter_and_helpers() -> None:
     assert "[REDACTED]" in msg
     assert redact_url("redis://default:s3cr3t@127.0.0.1:6379/0") == "redis://***@127.0.0.1:6379/0"
     assert redact_text("err http://u:p@host:8080") == "err http://***@host:8080"
+
+
+def test_tavily_key_redacted_and_validated(monkeypatch: pytest.MonkeyPatch) -> None:
+    _base_env(monkeypatch)
+    tavily_secret = "tvly-test-key-secret-value"
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example:5432/postgres")
+    monkeypatch.setenv("DIRECT_DATABASE_URL", "postgresql://u:p@db.example:5432/postgres")
+    monkeypatch.setenv("TAVILY_API_KEY", f"  {tavily_secret}  ")
+    monkeypatch.setenv("TAVILY_TIMEOUT_SECONDS", "10.5")
+    monkeypatch.setenv("TAVILY_MAX_RESULTS", "20")
+
+    cfg = load_settings(env_file=None)
+    assert cfg.tavily_api_key is not None
+    assert tavily_secret not in repr(cfg)
+    assert tavily_secret in cfg.secret_values()
+    safe = cfg.to_safe_dict()
+    assert safe["tavily_api_key"] == "[REDACTED]"
+    assert tavily_secret not in str(safe)
+
+    monkeypatch.setenv("TAVILY_API_KEY", "   ")
+    assert load_settings(env_file=None).tavily_api_key is None
+
+    monkeypatch.setenv("TAVILY_MAX_RESULTS", "25")
+    with pytest.raises(ValidationError, match="TAVILY_MAX_RESULTS"):
+        load_settings(env_file=None)
+
+    monkeypatch.setenv("TAVILY_MAX_RESULTS", "20")
+    monkeypatch.setenv("TAVILY_TIMEOUT_SECONDS", "0")
+    with pytest.raises(ValidationError, match="Timeout settings"):
+        load_settings(env_file=None)

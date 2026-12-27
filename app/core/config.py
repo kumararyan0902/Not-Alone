@@ -214,6 +214,10 @@ class Settings(BaseSettings):
     api_access_token: SecretStr | None = None
     cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    tavily_api_key: SecretStr | None = None
+    tavily_timeout_seconds: float = 15.0
+    tavily_max_results: int = 20
+
     @field_validator("database_url", "direct_database_url")
     @classmethod
     def _validate_required_db_url(cls, value: SecretStr) -> SecretStr:
@@ -239,7 +243,7 @@ class Settings(BaseSettings):
     def _validate_redis_fields(cls, value: SecretStr) -> SecretStr:
         return SecretStr(_validate_redis_url(value.get_secret_value()))
 
-    @field_validator("api_access_token")
+    @field_validator("api_access_token", "tavily_api_key")
     @classmethod
     def _normalize_optional_token(cls, value: SecretStr | None) -> SecretStr | None:
         if value is None:
@@ -247,11 +251,18 @@ class Settings(BaseSettings):
         raw = value.get_secret_value().strip()
         return SecretStr(raw) if raw else None
 
-    @field_validator("worker_health_timeout_seconds")
+    @field_validator("worker_health_timeout_seconds", "tavily_timeout_seconds")
     @classmethod
     def _validate_timeout(cls, value: float) -> float:
         if not math.isfinite(value) or value <= 0:
-            raise ValueError("WORKER_HEALTH_TIMEOUT_SECONDS must be a finite number > 0.")
+            raise ValueError("Timeout settings must be finite numbers > 0.")
+        return value
+
+    @field_validator("tavily_max_results")
+    @classmethod
+    def _validate_tavily_max_results(cls, value: int) -> int:
+        if value < 1 or value > 20:
+            raise ValueError("TAVILY_MAX_RESULTS must be between 1 and 20.")
         return value
 
     @field_validator("cors_allowed_origins")
@@ -286,6 +297,8 @@ class Settings(BaseSettings):
             candidates.append(self.test_database_url.get_secret_value())
         if self.api_access_token:
             candidates.append(self.api_access_token.get_secret_value())
+        if self.tavily_api_key:
+            candidates.append(self.tavily_api_key.get_secret_value())
         return tuple(c for c in candidates if c)
 
     def to_safe_dict(self) -> dict[str, Any]:
@@ -307,6 +320,9 @@ class Settings(BaseSettings):
             "worker_health_timeout_seconds": self.worker_health_timeout_seconds,
             "api_access_token": "[REDACTED]" if self.api_access_token else None,
             "cors_allowed_origins": self.cors_origins_list,
+            "tavily_api_key": "[REDACTED]" if self.tavily_api_key else None,
+            "tavily_timeout_seconds": self.tavily_timeout_seconds,
+            "tavily_max_results": self.tavily_max_results,
         }
 
 

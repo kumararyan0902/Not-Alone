@@ -8,6 +8,9 @@ import {
   listWorkerPings,
   triggerWorkerPing,
 } from "./api";
+import { DiscoveryView } from "./DiscoveryView";
+
+type TabKey = "discovery" | "status";
 
 const COMPONENT_LABELS: Array<[keyof HealthResponse["components"], string]> = [
   ["api", "API"],
@@ -38,6 +41,7 @@ function StatusCard({ name, health }: { name: string; health: ComponentHealth | 
 }
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<TabKey>("discovery");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [httpCode, setHttpCode] = useState<number | null>(null);
   const [pings, setPings] = useState<WorkerPingRecord[]>([]);
@@ -97,75 +101,106 @@ export function App() {
     <main className="page">
       <header className="header">
         <div>
-          <h1>Not-Alone — System Status</h1>
-          <p className="subtitle">Stage 0 Foundation Monitor (status endpoints only)</p>
+          <h1>Not-Alone</h1>
+          <p className="subtitle">B2B SaaS Competitive Intelligence Platform (Stages 0–1)</p>
         </div>
         <div className="actions">
-          <span className={`badge ${health?.status === "ok" ? "badge-ok" : "badge-err"}`}>
-            {health ? `${health.status.toUpperCase()} (HTTP ${httpCode})` : "UNREACHABLE"}
-          </span>
-          <button type="button" onClick={() => void refresh()}>
-            Refresh
-          </button>
-          <button type="button" onClick={() => void handleRunTestJob()} disabled={runningJob}>
-            {runningJob ? "Running job..." : "Run Celery Test Job"}
-          </button>
-        </div>
-      </header>
-
-      {error && <div className="alert">{error}</div>}
-
-      <section className="grid">
-        {COMPONENT_LABELS.map(([key, label]) => (
-          <StatusCard key={key} name={label} health={health?.components[key]} />
-        ))}
-      </section>
-
-      <section className="panel">
-        <div className="panel-header">
-          <h2>Recent Celery Test Jobs</h2>
+          <div className="tabs" role="tablist" aria-label="Views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "discovery"}
+              className={`tab-btn ${activeTab === "discovery" ? "tab-active" : ""}`}
+              onClick={() => setActiveTab("discovery")}
+            >
+              Discovery
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "status"}
+              className={`tab-btn ${activeTab === "status" ? "tab-active" : ""}`}
+              onClick={() => setActiveTab("status")}
+            >
+              System Status
+            </button>
+          </div>
           <label className="token-input">
             <span>Ops token (optional, memory only):</span>
             <input
               type="password"
               value={opsToken}
               onChange={(e) => setOpsToken(e.target.value)}
-              placeholder="Required only if API_ACCESS_TOKEN is set"
+              placeholder="Only if API_ACCESS_TOKEN is set"
               autoComplete="off"
             />
           </label>
         </div>
-        {pings.length === 0 ? (
-          <p className="subtitle">No worker ping records loaded yet.</p>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Requested</th>
-                <th>Status</th>
-                <th>Worker</th>
-                <th>Duration</th>
-                <th>Error</th>
-              </tr>
-            </thead>
-            <tbody>
-              {pings.map((p) => (
-                <tr key={p.id}>
-                  <td>{new Date(p.requested_at).toLocaleString()}</td>
-                  <td>{p.status}</td>
-                  <td>{p.worker_hostname ?? "—"}</td>
-                  <td>{p.duration_ms !== null ? `${p.duration_ms} ms` : "—"}</td>
-                  <td>{p.error_message ?? "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </section>
+      </header>
 
-      <footer className="footer">
-        Last checked: {health ? new Date(health.checked_at).toLocaleString() : "—"}
-      </footer>
+      {activeTab === "discovery" ? (
+        <DiscoveryView opsToken={opsToken} />
+      ) : (
+        <>
+          <div className="panel-header status-toolbar">
+            <span className={`badge ${health?.status === "ok" ? "badge-ok" : "badge-err"}`}>
+              {health ? `${health.status.toUpperCase()} (HTTP ${httpCode})` : "UNREACHABLE"}
+            </span>
+            <div className="actions">
+              <button type="button" onClick={() => void refresh()}>
+                Refresh
+              </button>
+              <button type="button" onClick={() => void handleRunTestJob()} disabled={runningJob}>
+                {runningJob ? "Running job..." : "Run Celery Test Job"}
+              </button>
+            </div>
+          </div>
+
+          {error && <div className="alert">{error}</div>}
+
+          <section className="grid">
+            {COMPONENT_LABELS.map(([key, label]) => (
+              <StatusCard key={key} name={label} health={health?.components[key]} />
+            ))}
+          </section>
+
+          <section className="panel">
+            <div className="panel-header">
+              <h2>Recent Celery Test Jobs</h2>
+            </div>
+            {pings.length === 0 ? (
+              <p className="subtitle">No worker ping records loaded yet.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Requested</th>
+                    <th>Status</th>
+                    <th>Worker</th>
+                    <th>Duration</th>
+                    <th>Error</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pings.map((p) => (
+                    <tr key={p.id}>
+                      <td>{new Date(p.requested_at).toLocaleString()}</td>
+                      <td>{p.status}</td>
+                      <td>{p.worker_hostname ?? "—"}</td>
+                      <td>{p.duration_ms !== null ? `${p.duration_ms} ms` : "—"}</td>
+                      <td>{p.error_message ?? "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </section>
+
+          <footer className="footer">
+            Last checked: {health ? new Date(health.checked_at).toLocaleString() : "—"}
+          </footer>
+        </>
+      )}
     </main>
   );
 }

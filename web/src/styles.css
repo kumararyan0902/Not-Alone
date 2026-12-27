@@ -164,3 +164,152 @@ td {
 .footer {
   margin-top: 16px;
 }
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tab-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+
+.tab-active {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+.status-toolbar {
+  margin-bottom: 12px;
+}
+
+h3 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+}
+
+.search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.blocklist-form {
+  margin-bottom: 12px;
+}
+
+.search-form input[type="text"],
+.search-form select,
+.inline-block-action select {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid #475569;
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+.category-input {
+  flex: 1 1 280px;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: #cbd5e1;
+}
+
+.run-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  font-size: 0.8rem;
+  padding: 4px 8px;
+}
+
+.chip-active {
+  border-color: #3b82f6;
+  background: #1d4ed8;
+  color: #ffffff;
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+.domain-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+a {
+  color: #93c5fd;
+  word-break: break-word;
+}
+
+.badge-region {
+  background: #334155;
+  color: #e2e8f0;
+}
+
+.badge-warn {
+  background: #78350f;
+  color: #fde68a;
+}
+
+.warn-text {
+  color: #fcd34d;
+  font-size: 0.8rem;
+  margin-top: 2px;
+}
+
+.notice {
+  background: #14532d;
+  color: #bbf7d0;
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.merged-details {
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: #cbd5e1;
+}
+
+.merged-details summary,
+.panel-summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.url-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.inline-block-action {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+td code {
+  font-size: 0.8rem;
+}

@@ -282,3 +282,39 @@ All 14 past Not-Alone chats are readable in full via `transcript_full.jsonl` (0 
 | 14 | 6 (alone) | 26 Dec, 15:31 | `1b09c6af` | Not-Alone SaaS Platform Rebuild | 710.1 KB | Done (tag `legacy-price-tracker` + Stage 0 `ca22d07`–`45f39c3`; CI green → L20–L22) |
 
 *Note: Do not forget the reminder after Stage 1 — decide whether to switch GitHub's default branch from `main` to `rebuild`.*
+
+---
+
+## Stage 1 (Discovery) Decisions (27 Dec 2026)
+
+### S1-1. Tavily Basic Search Behind a Small Interface (`httpx`)
+- **What we did:** Added `SearchProvider` protocol and `TavilySearchProvider` (`search_depth="basic"`, `max_results=20`, `topic="general"`, `country="india"` for India, `Authorization: Bearer`) using `httpx==0.29.0` (moved to `requirements.txt`).
+- **Why:** Easy to swap providers and run CI offline with a fake; Tavily Help Center permits long-term storage/caching of metadata and snippets (revisit `support@tavily.com` before multi-customer sharing). *(Discussed at the time.)*
+- **Other option:** `tavily-python` SDK or hardcoded route calls. *(Added later by AI — rejected.)*
+- **What broke:** Nothing.
+- **Lesson:** Use a small interface and keep `TAVILY_API_KEY` optional in `Settings.secret_values()`.
+- **Details:** 27 Dec 2026 | Active | Verified by AI (`MockTransport` contract tests, `ruff`, `pytest`; live call Not verified yet) | Files: `app/services/discovery/providers.py`, `app/core/config.py`.
+
+### S1-2. Local-Only Blocklist Filtering (No `exclude_domains` Sent to Tavily)
+- **What we did:** Stopped sending `exclude_domains` to Tavily; filter locally against the DB-backed `blocked_domains` table (seeded with 48 domains in `0004_stage1_discovery`). Store every blocked hit (matching rule + category) and every merged URL per domain on `discovery_runs`.
+- **Why:** Shows everything blocked and why, so false positives are easy to spot and fix without editing files or dirtying git. *(Discussed at the time.)*
+- **Other option:** Sending `exclude_domains` to Tavily or a `.txt` blocklist file. *(Rejected.)*
+- **What broke:** Nothing.
+- **Lesson:** Keep filtering observable before optimizing away noisy hits.
+- **Details:** 27 Dec 2026 | Active | Verified by AI (`test_discovery_service.py`, `test_discovery_api.py`; live DB migration Not verified yet) | Files: `app/services/discovery/service.py`, `alembic/versions/0004_stage1_discovery.py`.
+
+### S1-3. Offline `tldextract` + Auto-Only Multi-Product Collision Flag
+- **What we did:** Used `tldextract==5.4.0` strictly offline (`suffix_list_urls=()`, `cache_dir=None`) to normalize to registrable domain (`.co.in` safe) and removed any known-suite seed list. Multi-product flag triggers only when 2+ distinct product subdomains/paths collide, ignoring non-product subdomains (`www`, `app`, `blog`, `docs`, `help`, `support`, etc.).
+- **Why:** Enforces unique domains in PostgreSQL without brittle string splitting or hardcoded company lists. *(Discussed at the time.)*
+- **Other option:** `host.split(".")[-2:]` (breaks `.co.in`) or a known-suite list. *(Rejected.)*
+- **What broke:** Initial IDNA test used `.example` (not a real PSL TLD); switched test to `.de`.
+- **Lesson:** Use the bundled PSL offline and test real TLDs.
+- **Details:** 27 Dec 2026 | Active | Verified by AI (`test_domain_utils.py`, socket blocked) | Files: `app/services/discovery/domains.py`.
+
+### S1-4. Discovery Eval Script, Scoring `/10` & Partial CSV Support
+- **What we did:** Built `scripts/eval_discovery.py` with 20 drafted queries (10 India, 10 Global), `--query-mode with-saas|without-saas|both` (~40 credits), read-only DB blocklist loading for `--live`, git-ignored `data/exports/` outputs, and `--score` supporting partly filled CSVs.
+- **Why:** Empty slots count as not relevant (`X/10` per query, `>= 70%` across 200 total slots), letting us test whether appending `"SaaS"` attracts listicles. *(Discussed at the time.)*
+- **Other option:** Dividing by returned count only or writing eval rows to Supabase. *(Rejected.)*
+- **What broke:** Nothing.
+- **Lesson:** Measure recall honestly and keep experiments out of live data tables.
+- **Details:** 27 Dec 2026 | Active | Verified by AI (`--dry-run`, `--provider fake`, partial `--score` tests; live Tavily eval Not verified yet) | Files: `scripts/eval_discovery.py`.
